@@ -31,7 +31,9 @@ macOS 两个架构别下错：M 系列芯片用 `arm64`，Intel Mac 用 `x64`。
 
 **其他**：散图模式支持断点续传（已有瓦片跳过）；`200` 但内容是 HTML / JSON 的错误页不再写盘；任务改成流式生成，全球高倍级不会再被任务列表吃光内存；进度每秒刷新并给出剩余时间。
 
-**体积**：打包排掉了用不到的标准库（`tkinter` / `unittest` / `setuptools` / `multiprocessing` / `asyncio` 等），Linux 与 macOS 额外 `--strip` 去符号表。
+**体积**：打包排掉了用不到的标准库（`tkinter` / `unittest` / `setuptools` / `multiprocessing` / `asyncio` 等），Linux 与 macOS 额外 `--strip` 去符号表。Linux 包从 23.4 MB 降到 9.7 MB。
+
+**修复双击闪退**：以前双击 exe 跑完，进程一退窗口就关掉，看起来像崩溃。现在结束时停一次回车；真出异常会把 `crash.log` 写到 exe 同目录，窗口关掉也能查。管道 / 重定向调用不会多停这一步。
 
 ## 主要特性
 
