@@ -535,33 +535,58 @@ class FileSink:
         pass
 
 
+def _tile_key(z, x, y):
+    """把 (z,x,y) 压成一个整数，几十万张也只占几 MB 内存。"""
+    return (z << 48) | (x << 24) | y
+
+
 class MBTilesSink:
     """MBTiles 单文件输出（SQLite），批量事务提交，实测约 4.5 万张/秒。
 
     写入走单独一条线程 —— sqlite3 连接不能跨线程用，而且顺序批量提交
     比多线程各写各的快得多。队列有上限，写不过来时 put 会阻塞形成背压。
+
+    支持断点续传：启动时把库里已有的瓦片读进内存，命中就跳过，
+    Ctrl+C 中断后重跑不会重下已经拿到的。
     """
 
     def __init__(self, path, ext):
         self.path, self.ext = path, ext
         self.saved = self.skipped = 0
+        self.existing = set()
         self.err = None
         self.q = queue.Queue(maxsize=8192)
+        self._load_existing()
         self._t = threading.Thread(target=self._writer, daemon=True)
         self._t.start()
+
+    def _load_existing(self):
+        conn = sqlite3.connect(self.path)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE IF NOT EXISTS tiles ("
+                     "zoom_level INTEGER, tile_column INTEGER, "
+                     "tile_row INTEGER, tile_data BLOB)")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS tile_index ON tiles "
+                     "(zoom_level, tile_column, tile_row)")
+        conn.execute("CREATE TABLE IF NOT EXISTS metadata (name TEXT, value TEXT)")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS name ON metadata (name)")
+        conn.commit()
+        try:
+            # 库里存的是 TMS 行号，转回 XYZ 的 y 再比对
+            for z, x, r in conn.execute(
+                    "SELECT zoom_level, tile_column, tile_row FROM tiles"):
+                self.existing.add(_tile_key(z, x, (1 << z) - 1 - r))
+        except sqlite3.OperationalError:
+            pass
+        conn.close()
+        if self.existing:
+            print(f"  -> 库里已有 {len(self.existing):,} 张瓦片，本次自动跳过")
 
     def _writer(self):
         try:
             conn = sqlite3.connect(self.path)
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=OFF")     # 中途断电会丢最后一批，可接受
-            conn.execute("CREATE TABLE IF NOT EXISTS tiles ("
-                         "zoom_level INTEGER, tile_column INTEGER, "
-                         "tile_row INTEGER, tile_data BLOB)")
-            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS tile_index ON tiles "
-                         "(zoom_level, tile_column, tile_row)")
-            conn.execute("CREATE TABLE IF NOT EXISTS metadata (name TEXT, value TEXT)")
-            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS name ON metadata (name)")
             batch = []
             while True:
                 item = self.q.get()
@@ -587,6 +612,11 @@ class MBTilesSink:
         self.saved += len(batch)
 
     def put(self, z, x, y, data):
+        k = _tile_key(z, x, y)
+        if SKIP_EXISTING and k in self.existing:
+            self.skipped += 1                          # 断点续传：库里已经有这张
+            return False
+        self.existing.add(k)
         self.q.put((z, x, y, data))
         return True
 
