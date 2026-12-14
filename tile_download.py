@@ -18,14 +18,18 @@ import math
 import time
 import random
 import threading
+import argparse
 import itertools
 import hashlib
 import queue
+import json
+import socket
 import sqlite3
 import traceback
 import http.client
 import http.server
 import urllib.request
+from collections import deque
 from urllib.parse import urlparse
 from concurrent.futures import (ThreadPoolExecutor, as_completed, CancelledError,
                                 wait, FIRST_COMPLETED)
@@ -287,9 +291,29 @@ def _thread_sub(subdomains):
     return sub
 
 
-def fetch(tpl, z, x, y, subdomains, retries=MAX_RETRIES):
+MAX_BODY = 32 * 1024 * 1024      # 单张瓦片响应体上限，防异常大响应吃内存
+MAX_REDIRECTS = 5
+
+
+def _retry_after_seconds(value, default):
+    """解析 Retry-After。只认秒数形式，解析不了就用默认退避。"""
+    if value:
+        try:
+            return min(120.0, max(0.0, float(value)))
+        except (TypeError, ValueError):
+            pass
+    return default
+
+
+def fetch(tpl, z, x, y, subdomains, retries=MAX_RETRIES, stats=None, aimd=None, limiter=None):
+    """取一张瓦片。返回 (z, x, y, data, err)。
+
+    成功时 data 有值、err 为 None；404 是正常情况（err 为 ('404', ...)、data 为 None）；
+    其余失败 err 是 (kind, detail)，kind 用于失败记录和统计分类。
+    """
     if _stop.is_set():                                  # 已收到 Ctrl+C，不再发起请求
-        return z, x, y, None
+        return z, x, y, None, ("stopped", "")
+
     scheme, netloc_t, path_t = tpl
     host_t, _, port_t = netloc_t.partition(":")
     host = host_t.replace("{s}", _thread_sub(subdomains))
@@ -297,11 +321,23 @@ def fetch(tpl, z, x, y, subdomains, retries=MAX_RETRIES):
     path = (path_t.replace("{z}", str(z))
                   .replace("{x}", str(x))
                   .replace("{y}", str(y)))
-    if not _sleep(random.uniform(DELAY_MIN, DELAY_MAX)):  # 轻微抖动，避免整齐脉冲
-        return z, x, y, None
+    last_err = ("network", "unknown")
+
     for attempt in range(retries + 1):
         if _stop.is_set():
-            return z, x, y, None
+            return z, x, y, None, ("stopped", "")
+        if limiter is not None:                         # 全局限速：重试也要过令牌桶
+            limiter.acquire()
+        if aimd is not None:                            # 429 之后全员冷却，别各重各的
+            cool = aimd.cooldown()
+            if cool > 0 and not _sleep(cool):
+                return z, x, y, None, ("stopped", "")
+        if attempt > 0 and stats is not None:
+            stats.retry()
+        if not _sleep(random.uniform(DELAY_MIN, DELAY_MAX)):  # 轻微抖动，避免整齐脉冲
+            return z, x, y, None, ("stopped", "")
+
+        t0 = time.time()
         try:
             conn = _get_conn(scheme, host, port)
             req_path = path
@@ -312,27 +348,224 @@ def fetch(tpl, z, x, y, subdomains, retries=MAX_RETRIES):
             conn.request("GET", req_path, headers=headers)
             resp = conn.getresponse()
             status = resp.status
-            data = resp.read()                          # 必须读完，否则连接无法复用
+            # 最多读上限多一点：正常瓦片就几十 KB，超了说明响应不对，别往内存里灌
+            data = resp.read(MAX_BODY + 1)
+            too_big = len(data) > MAX_BODY
+            if too_big:
+                data = b""
+            retry_after = resp.getheader("Retry-After")
+            location = resp.getheader("Location")
+            if stats is not None:
+                stats.request(status, time.time() - t0, len(data))
+
             if status == 200 and data:
-                return z, x, y, data
+                return z, x, y, data, None
+            if status == 200 and not data:
+                last_err = ("empty", "200 但响应体为空")
+                return z, x, y, None, last_err
+            if too_big:
+                last_err = ("toolarge", f">{MAX_BODY} 字节")
+                return z, x, y, None, last_err
             if status == 404:
-                return z, x, y, None                    # 瓦片不存在，正常情况
+                return z, x, y, None, ("404", "not found")
+            if status in (301, 302, 303, 307, 308) and location and attempt < retries:
+                u = urlparse(location)
+                scheme = u.scheme or scheme
+                host = u.hostname or host
+                port = u.port or (443 if scheme == "https" else 80)
+                path = (u.path or "/") + (("?" + u.query) if u.query else "")
+                _drop_conn()
+                last_err = ("redirect", location)
+                continue
             if status == 429:                           # 被限流
                 _drop_conn()
-                if not _sleep(3 * (2 ** attempt)):
-                    return z, x, y, None
+                wait = _retry_after_seconds(retry_after, 3 * (2 ** attempt))
+                if aimd is not None:
+                    aimd.on_429(wait)
+                if attempt < retries and not _sleep(wait):
+                    return z, x, y, None, ("stopped", "")
+                last_err = ("429", f"retry-after={retry_after}")
                 continue
             if status in (500, 502, 503, 504):
                 _drop_conn()
-                if not _sleep(1 + attempt):
-                    return z, x, y, None
+                if aimd is not None:
+                    aimd.on_5xx()
+                if attempt < retries and not _sleep(1 + attempt):
+                    return z, x, y, None, ("stopped", "")
+                last_err = (str(status), f"server error {status}")
                 continue
-            return z, x, y, None
-        except Exception:
-            _drop_conn()                                # 服务端关连接等，重连重试
-            if not _sleep(0.5 * (attempt + 1)):
-                return z, x, y, None
-    return z, x, y, None
+            last_err = (str(status), f"unexpected status {status}")
+            return z, x, y, None, last_err
+        except socket.timeout:
+            _drop_conn()
+            last_err = ("timeout", "read timeout")
+        except Exception as e:                          # 服务端关连接等，重连重试
+            _drop_conn()
+            last_err = ("network", f"{type(e).__name__}: {e}")
+        # 重试次数用完就到此为止，不再白睡一轮
+        if attempt < retries and not _sleep(0.5 * (attempt + 1)):
+            return z, x, y, None, ("stopped", "")
+    return z, x, y, None, last_err
+
+
+class RateLimiter:
+    """全局令牌桶：每秒最多 rps 个请求（含重试）。rps<=0 表示不限。"""
+
+    def __init__(self, rps):
+        self.rps = float(rps or 0)
+        self._lock = threading.Lock()
+        self._next = 0.0
+
+    def acquire(self):
+        if self.rps <= 0:
+            return
+        with self._lock:
+            now = time.time()
+            wait = max(0.0, self._next - now)
+            self._next = max(now, self._next) + 1.0 / self.rps
+        if wait > 0:
+            _sleep(wait)
+
+
+class Aimd:
+    """自适应并发窗口：加性增长（稳定时 +1），乘性降低（429 时减半）。
+
+    上限永远是用户填的并发数，只会在 [2, max] 之间收缩和恢复。
+    429 时置一个共享冷却时间，所有线程一起等 —— 否则各线程独立重试会打成风暴。
+    """
+
+    def __init__(self, max_limit, start=16):
+        self.max = max(1, int(max_limit))
+        self.limit = min(max(1, int(start)), self.max)
+        self._lock = threading.Lock()
+        self._win_start = time.time()
+        self._total = 0
+        self._ok = 0
+        self._429 = 0
+        self._cool_until = 0.0
+
+    def current(self):
+        return self.limit
+
+    def cooldown(self):
+        return max(0.0, self._cool_until - time.time())
+
+    def on_429(self, wait):
+        with self._lock:
+            self.limit = max(2, self.limit // 2)
+            self._cool_until = max(self._cool_until, time.time() + min(float(wait), 30.0))
+            self._429 += 1
+
+    def on_5xx(self):
+        with self._lock:
+            self.limit = max(2, self.limit - max(1, self.limit // 4))
+
+    def record(self, ok):
+        with self._lock:
+            self._total += 1
+            if ok:
+                self._ok += 1
+            now = time.time()
+            if now - self._win_start >= 2.0:
+                rate = self._ok / max(1, self._total)
+                if self._429 == 0 and rate >= 0.95 and self.limit < self.max:
+                    self.limit += 1
+                self._win_start = now
+                self._total = self._ok = self._429 = 0
+
+
+class Stats:
+    """实时统计，线程安全，供进度行使用。"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.requests = 0
+        self.ok = 0
+        self.errors = 0
+        self.count_429 = 0
+        self.retries = 0
+        self.bytes = 0
+        self.lat = deque(maxlen=400)
+
+    def request(self, status, latency, nbytes):
+        with self._lock:
+            self.requests += 1
+            self.bytes += nbytes
+            self.lat.append(latency)
+            if 200 <= status < 400:
+                self.ok += 1
+            else:
+                self.errors += 1
+            if status == 429:
+                self.count_429 += 1
+
+    def retry(self):
+        with self._lock:
+            self.retries += 1
+
+    def snapshot(self):
+        with self._lock:
+            lat = sorted(self.lat)
+            n = len(lat)
+            p95 = lat[min(n - 1, int(n * 0.95))] if n else 0.0
+            return {
+                "requests": self.requests, "ok": self.ok, "errors": self.errors,
+                "r429": self.count_429, "retries": self.retries, "bytes": self.bytes,
+                "p95": p95, "avg": (sum(lat) / n) if n else 0.0,
+            }
+
+
+def is_retryable(kind):
+    """429 / 5xx / 超时 / 网络错误 / 空响应 可以补下载；404 和内容问题不算。"""
+    return kind in ("429", "500", "502", "503", "504", "timeout", "network",
+                    "empty", "toolarge")
+
+
+class FailedLog:
+    """失败瓦片记录（jsonl）。--retry-failed 靠它定位要补哪几张。"""
+
+    def __init__(self, path, source):
+        self.path = path
+        self.source = source
+        self._lock = threading.Lock()
+
+    def add(self, z, x, y, kind, detail, attempts):
+        rec = {"z": z, "x": x, "y": y, "source": self.source, "kind": kind,
+               "detail": str(detail), "attempts": attempts,
+               "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+        with self._lock:
+            with open(self.path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    def load(self, retryable_only=True):
+        """读回本数据源的失败记录，同一张瓦片只留最后一条。"""
+        if not os.path.exists(self.path):
+            return []
+        uniq = {}
+        with open(self.path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                if rec.get("source") != self.source:
+                    continue
+                if retryable_only and not is_retryable(rec.get("kind", "")):
+                    continue
+                uniq[(rec.get("z"), rec.get("x"), rec.get("y"))] = rec
+        return list(uniq.values())
+
+    def rewrite(self, remaining):
+        """补下载成功后，把记录重写成只保留仍失败的。"""
+        tmp = self.path + ".tmp"
+        with self._lock:
+            with open(tmp, "w", encoding="utf-8") as f:
+                for r in remaining:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            os.replace(tmp, self.path)
 
 
 def is_image(data):
@@ -402,7 +635,7 @@ def _probe_many(tpl, subdomains, bbox, zs, workers):
         for fut in as_completed(jobs):
             z, i = jobs[fut]
             try:
-                _, _, _, data = fut.result()
+                _, _, _, data, _err = fut.result()
             except Exception:
                 data = None
             out[z][i] = digest(data) if (data and is_image(data)) else None
@@ -630,15 +863,23 @@ class MBTilesSink:
     FLUSH_INTERVAL = 1.0    # 秒：没攒满也提交，低速时不会长时间不落盘
     PUT_TIMEOUT = 1.0       # 队列满时单次等待，用来定期检查写入线程还活着没
     JOIN_TIMEOUT = 30.0     # 收尾等写入线程的上限，绝不无限等
+    LAZY_INDEX_ABOVE = 1_000_000   # 存量超过这个数就按 zoom 分段加载索引
 
-    def __init__(self, path, ext, synchronous="NORMAL"):
+    def __init__(self, path, ext, synchronous="NORMAL", batch_size=2000,
+                 queue_mb=64, queue_size=8192):
         self.path, self.ext = path, ext
         self.synchronous = synchronous
+        self.batch_size = max(1, int(batch_size))
+        self.queue_limit = max(0, int(queue_mb * 1024 * 1024))   # 0 = 只限条数
         self.saved = self.skipped = 0
         self.existing = set()
+        self.lazy = False
+        self._loaded_z = None
+        self._queued = 0
+        self._qlock = threading.Lock()
         self.err = None
         self.writer_failed = threading.Event()   # 写入线程挂了，主线程别再往里塞
-        self.q = queue.Queue(maxsize=8192)
+        self.q = queue.Queue(maxsize=max(1, int(queue_size)))
         self._load_existing()
         self._t = threading.Thread(target=self._writer, daemon=True)
         self._t.start()
@@ -647,6 +888,7 @@ class MBTilesSink:
         conn = sqlite3.connect(self.path)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("PRAGMA cache_size=-16000")      # 16MB 页缓存
         conn.execute("CREATE TABLE IF NOT EXISTS tiles ("
                      "zoom_level INTEGER, tile_column INTEGER, "
                      "tile_row INTEGER, tile_data BLOB)")
@@ -655,16 +897,39 @@ class MBTilesSink:
         conn.execute("CREATE TABLE IF NOT EXISTS metadata (name TEXT, value TEXT)")
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS name ON metadata (name)")
         conn.commit()
+        total = 0
         try:
-            # 库里存的是 TMS 行号，转回 XYZ 的 y 再比对
-            for z, x, r in conn.execute(
-                    "SELECT zoom_level, tile_column, tile_row FROM tiles"):
-                self.existing.add(_tile_key(z, x, (1 << z) - 1 - r))
+            total = conn.execute("SELECT COUNT(*) FROM tiles").fetchone()[0]
         except sqlite3.OperationalError:
             pass
+        if total > self.LAZY_INDEX_ABOVE:
+            # 千万级还全量常驻内存不现实：改成按 zoom 分段加载（任务按 z 递增生成，
+            # 同一时刻只会用到当前这一级）
+            self.lazy = True
+            print(f"  -> 库里已有 {total:,} 张瓦片，索引改为按级别分段加载")
+        elif total:
+            try:
+                # 库里存的是 TMS 行号，转回 XYZ 的 y 再比对
+                for z, x, r in conn.execute(
+                        "SELECT zoom_level, tile_column, tile_row FROM tiles"):
+                    self.existing.add(_tile_key(z, x, (1 << z) - 1 - r))
+            except sqlite3.OperationalError:
+                pass
+            print(f"  -> 库里已有 {total:,} 张瓦片，本次自动跳过")
         conn.close()
-        if self.existing:
-            print(f"  -> 库里已有 {len(self.existing):,} 张瓦片，本次自动跳过")
+
+    def _load_zoom(self, z):
+        conn = sqlite3.connect(self.path)
+        try:
+            self.existing = set()
+            for x, r in conn.execute(
+                    "SELECT tile_column, tile_row FROM tiles WHERE zoom_level=?", (z,)):
+                self.existing.add(_tile_key(z, x, (1 << z) - 1 - r))
+        except sqlite3.OperationalError:
+            self.existing = set()
+        finally:
+            conn.close()
+        self._loaded_z = z
 
     def _writer(self):
         conn = None
@@ -689,8 +954,10 @@ class MBTilesSink:
                     continue
                 if item is None:                       # 收工信号
                     break
+                with self._qlock:
+                    self._queued -= len(item[3])
                 batch.append(item)
-                if len(batch) >= MB_BATCH:
+                if len(batch) >= self.batch_size:
                     self._flush(conn, batch)
                     batch = []
                     deadline = time.time() + self.FLUSH_INTERVAL
@@ -708,14 +975,17 @@ class MBTilesSink:
                     pass
 
     def _flush(self, conn, batch):
-        # MBTiles 是 TMS 行号：tile_row = 2^z - 1 - y，跟 XYZ 的 y 上下相反
+        # MBTiles 是 TMS 行号：tile_row = 2^z - 1 - y，跟 XYZ 的 y 上下相反。
+        # 用 IGNORE 而不是 REPLACE：已经判过重，真撞上也不该无意义地重写一遍。
         conn.executemany(
-            "INSERT OR REPLACE INTO tiles VALUES (?,?,?,?)",
+            "INSERT OR IGNORE INTO tiles VALUES (?,?,?,?)",
             ((z, x, (1 << z) - 1 - y, data) for (z, x, y, data) in batch))
         conn.commit()
         self.saved += len(batch)                        # 只有提交成功才计入已落盘
 
     def contains(self, z, x, y):
+        if self.lazy and self._loaded_z != z:
+            self._load_zoom(z)                          # 大库：切到哪级加载哪级
         return _tile_key(z, x, y) in self.existing
 
     def read(self, z, x, y):
@@ -735,15 +1005,21 @@ class MBTilesSink:
         if SKIP_EXISTING and k in self.existing:
             self.skipped += 1                          # 断点续传：库里已经有这张
             return False
+        size = len(data)
         while True:
             if self.writer_failed.is_set():
                 # 写入线程已经退出，再塞只会让主线程永久卡在队列上
                 raise RuntimeError(f"MBTiles 写入线程已失败：{self.err}")
+            if self.queue_limit and (self._queued + size) > self.queue_limit:
+                time.sleep(0.05)                       # 队列字节已满，等写线程消化
+                continue
             try:
                 self.q.put((z, x, y, data), timeout=self.PUT_TIMEOUT)
                 break
             except queue.Full:
                 continue                               # 定期回来检查写入线程
+        with self._qlock:
+            self._queued += size
         self.existing.add(k)
         return True
 
@@ -833,7 +1109,7 @@ def drain_pending(pending, sink):
             fut.cancel()                     # 还没跑起来的直接作废，不再等它
             continue
         try:
-            z, x, y, data = fut.result()
+            z, x, y, data, _err = fut.result()
         except CancelledError:
             continue
         except Exception:
@@ -1005,48 +1281,118 @@ def write_mbtiles_preview(out_dir, db_path, ext, min_z, max_z, bbox,
     return index, write_preview_launcher(out_dir)
 
 
-def main():
-    argv = sys.argv[1:]
-    # 打包后预览用：tile-download.exe --serve <输出目录> [--port 8000]
-    if "--serve" in argv:
-        i = argv.index("--serve")
-        target = argv[i + 1] if len(argv) > i + 1 else "."
-        port = 8000
-        if "--port" in argv:
-            j = argv.index("--port")
-            port = int(argv[j + 1]) if len(argv) > j + 1 else port
-        serve_mbtiles(target, port)
-        return
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="tile-download",
+        description="下载 XYZ 瓦片底图。不带 --url 就进交互模式；带了就全自动。")
+    p.add_argument("--url", help="底图服务地址，含 {z}/{x}/{y}，可选 {s}")
+    p.add_argument("--min-zoom", type=int, help="最小级别")
+    p.add_argument("--max-zoom", type=int, help="最大级别")
+    p.add_argument("--bbox", help="minlon,minlat,maxlon,maxlat")
+    p.add_argument("--workers", type=int, help="最大并发数（自适应窗口的上限）")
+    p.add_argument("--max-rps", type=float, default=0, help="全局每秒请求上限，0=不限")
+    p.add_argument("--output", help="输出目录")
+    p.add_argument("--format", choices=("mbtiles", "files", "both"), help="输出格式")
+    p.add_argument("--subdomains", help='子域，如 ["1","2"] 或 1,2')
+    p.add_argument("--batch-size", type=int, default=MB_BATCH, help="MBTiles 每批事务行数")
+    p.add_argument("--queue-size", type=int, default=8192, help="MBTiles 写入队列条数上限")
+    p.add_argument("--queue-mb", type=int, default=64, help="MBTiles 写入队列字节上限(MB)")
+    p.add_argument("--timeout", type=float, help="单请求超时(秒)")
+    p.add_argument("--retries", type=int, help="失败重试次数")
+    p.add_argument("--retry-failed", action="store_true", help="只补下载上次失败的瓦片")
+    p.add_argument("--no-probe", action="store_true", help="关闭级别自动探测")
+    p.add_argument("--config", help="JSON 配置文件；命令行参数优先")
+    p.add_argument("--benchmark", action="store_true", help="跑一次本地基准后退出")
+    return p
 
-    print("=== 底图瓦片下载 ===")
-    print("（运行中按 Ctrl+C 可随时中断，已下载的瓦片会保留）")
-    url = input_line("底图服务地址（含 {z}/{x}/{y}，可选 {s}）: ")
-    if not url:
-        print("地址不能为空，退出。")
-        sys.exit(1)
-    max_z = int(ask("最大级别", "18"))
-    min_z = int(ask("最小级别", "0"))
-    subdomains = parse_subdomains(
-        input_line('子域（可选）格式 ["1","2","3"] 或 1,2,3，回车=默认: ')
-    )
-    if "{s}" in url:
+
+def run_benchmark():
+    """--benchmark：本地起一个瓦片服务跑 1365 张，报告真实吞吐。"""
+    import struct
+    import zlib
+    import tempfile
+
+    def png(seed):
+        raw = bytearray()
+        for y in range(16):
+            raw.append(0)
+            for x in range(16):
+                raw += bytes(((seed + x) & 255, (seed * 3 + y) & 255, seed & 255))
+
+        def chunk(tag, d):
+            return (struct.pack(">I", len(d)) + tag + d
+                    + struct.pack(">I", zlib.crc32(tag + d) & 0xFFFFFFFF))
+        return (b"\x89PNG\r\n\x1a\n"
+                + chunk(b"IHDR", struct.pack(">IIBBBBB", 16, 16, 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+                + chunk(b"IEND", b""))
+
+    cache = {}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            try:
+                parts = self.path.strip("/").split("/")
+                z, x, y = int(parts[0]), int(parts[1]), int(parts[2].split(".")[0])
+            except Exception:
+                z = x = y = 0
+            key = (z, x, y)
+            body = cache.get(key)
+            if body is None:
+                body = png((z * 1000 + x * 10 + y) % 250)
+                cache[key] = body
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    srv.daemon_threads = True
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    tiles = []
+    for z in range(6):
+        n = 1 << z
+        for x in range(n):
+            for y in range(n):
+                tiles.append((z, x, y))
+    print(f"本地基准：{len(tiles)} 张，16 并发，输出到临时目录……")
+    out = tempfile.mkdtemp(prefix="td-bench-")
+    try:
+        o = options = {
+            "url": f"http://127.0.0.1:{port}/{{z}}/{{x}}/{{y}}.png",
+            "min_z": 0, "max_z": 5, "bbox": None, "subs": ["a"], "workers": 16,
+            "out": out, "mode": "mbtiles", "rps": 0, "probe": False,
+            "batch": MB_BATCH, "qsize": 8192, "qmb": 64, "retry_failed": False,
+        }
+        t0 = time.time()
+        _run_download(o)
+        el = time.time() - t0
+        print(f"基准完成：{len(tiles)} 张 / {el:.2f}s = {len(tiles) / el:.0f} 张/秒")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def _run_download(o):
+    """核心流程。o 是已经解析好的参数字典（交互和 CLI 都汇聚到这里）。"""
+    url = o["url"]
+    max_z = int(o["max_z"])
+    min_z = int(o["min_z"])
+    subdomains = o["subs"]
+    concurrency = max(1, int(o["workers"]))
+    out_dir = o["out"]
+    mode = o["mode"]
+    bbox = o["bbox"]
+    retry_failed = o.get("retry_failed", False)
+    if "{s}" in url and o.get("show_subs", True):
         print(f"  -> 使用的子域：{subdomains}")
-    concurrency = int(ask("并发线程数", str(CONCURRENCY)))
-    out_dir = ask("输出目录", ".")
-    mode = ask("输出格式 mbtiles/files/both", OUTPUT_MODE).strip().lower()
-    if mode not in ("mbtiles", "files", "both"):
-        print(f"  -> 不认识「{mode}」，按 {OUTPUT_MODE} 处理")
-        mode = OUTPUT_MODE
-    bbox_str = input_line("裁剪范围 经纬度(minlon,minlat,maxlon,maxlat)，回车=全球: ")
-    bbox = None
-    if bbox_str:
-        try:
-            bbox = tuple(float(v) for v in bbox_str.split(","))
-            if len(bbox) != 4:
-                raise ValueError
-        except Exception:
-            print("范围格式错误，按全球处理。")
-            bbox = None
 
     init_proxy()
     if _PROXY:
@@ -1058,6 +1404,7 @@ def main():
     db_name = os.path.basename(os.path.abspath(out_dir)).lower() or "tiles"
     db_path = os.path.join(out_dir, db_name + ".mbtiles")
     src_id = hashlib.sha1(url.encode("utf-8")).hexdigest()[:16]
+    failed_log = FailedLog(os.path.join(out_dir, "failed_tiles.jsonl"), src_id)
 
     prev_max, prev_src, prev_n = (None, None, 0)
     if mode in ("mbtiles", "both"):
@@ -1070,9 +1417,18 @@ def main():
                 print("已取消。")
                 sys.exit(0)
 
+    # --retry-failed：只补上次可重试的失败，不重新枚举整个范围
+    retry_list = None
+    if retry_failed:
+        retry_list = failed_log.load(retryable_only=True)
+        if not retry_list:
+            print("没有需要补下载的失败瓦片。")
+            return
+        print(f"  -> 补下载：{len(retry_list)} 张上次失败的瓦片")
+
     # 先把级别对齐到服务真实能力，再算总量。否则会照着用户填的 19 级算出几十万张
     # 根本拿不到数据的瓦片，白跑请求、白占磁盘。
-    if PROBE_ENABLED and max_z > min_z:
+    if not retry_failed and o.get("probe", True) and max_z > min_z:
         if prev_max is not None and prev_n > 0:
             # 这个库上次已经探过并把结果记进 metadata 了，不必再发一轮探测请求
             print(f"  -> 沿用库里记录的级别：最高 {prev_max} 级（跳过探测）")
@@ -1101,10 +1457,16 @@ def main():
         print(f"最大级别 {max_z} 小于最小级别 {min_z}，退出。")
         sys.exit(1)
 
-    total = 0
-    for z in range(min_z, max_z + 1):
-        x0, x1, y0, y1 = tile_range_for_bbox(bbox, z)
-        total += (x1 - x0 + 1) * (y1 - y0 + 1)
+    if retry_failed:
+        total = len(retry_list)
+        # 补下载不重算范围：级别边界只用于预览页标注
+        zs = [r["z"] for r in retry_list]
+        min_z, max_z = min(zs), max(zs)
+    else:
+        total = 0
+        for z in range(min_z, max_z + 1):
+            x0, x1, y0, y1 = tile_range_for_bbox(bbox, z)
+            total += (x1 - x0 + 1) * (y1 - y0 + 1)
     print(f"预计约 {total:,} 张瓦片（{min_z}–{max_z} 级）。")
     if total > 1_000_000:
         if ask_yes("数量很大，确认继续？") != "y":
@@ -1113,12 +1475,20 @@ def main():
 
     sinks = []
     if mode in ("mbtiles", "both"):
-        sinks.append(MBTilesSink(db_path, ext))
+        sinks.append(MBTilesSink(db_path, ext, batch_size=o.get("batch", MB_BATCH),
+                                 queue_mb=o.get("qmb", 64),
+                                 queue_size=o.get("qsize", 8192)))
     if mode in ("files", "both"):
         sinks.append(FileSink(out_dir, ext))
     sink = sinks[0] if len(sinks) == 1 else MultiSink(sinks)
     if mode in ("mbtiles", "both"):
         print(f"  -> 瓦片写进 {os.path.basename(db_path)}（单文件，比几万个小文件快两个数量级）")
+
+    stats = Stats()
+    limiter = RateLimiter(o.get("rps", 0))
+    aimd = Aimd(concurrency, start=min(16, concurrency))
+    if o.get("rps", 0):
+        print(f"  -> 全局限速：{o['rps']:.0f} 请求/秒")
 
     done = saved = skipped = failed = rejected = filled = 0
     tile_size = TILE_SIZE               # 0 = 还没测出来，拿第一张成功的图当样本
@@ -1128,6 +1498,10 @@ def main():
 
     def gen_tasks():
         """逐张产出，不预先建百万条任务的列表（全球 18 级会直接把内存吃光）。"""
+        if retry_list is not None:
+            for r in retry_list:
+                yield r["z"], r["x"], r["y"]
+            return
         for z in range(min_z, max_z + 1):
             x0, x1, y0, y1 = tile_range_for_bbox(bbox, z)
             for x in range(x0, x1 + 1):
@@ -1137,15 +1511,16 @@ def main():
     it = gen_tasks()
     pending = set()
     window = max(concurrency * WINDOW_FACTOR, concurrency + 1)
+    remaining_failed = {(r["z"], r["x"], r["y"]): r for r in (retry_list or [])}
 
     def top_up():
-        """补任务到窗口大小。
+        """补任务到当前自适应窗口大小。
 
         本地已经有的瓦片在这里就直接判掉，不提交、不发请求 —— 这是续传
         真正省时间的地方；以前是发完请求、拿到响应才判断要不要写。
         """
         nonlocal done, saved, skipped, filled
-        while len(pending) < window and not _stop.is_set():
+        while len(pending) < min(aimd.current() * WINDOW_FACTOR, window) and not _stop.is_set():
             try:
                 z, x, y = next(it)
             except StopIteration:
@@ -1159,21 +1534,29 @@ def main():
                 saved += 1
                 done += 1
                 continue
-            pending.add(ex.submit(fetch, tpl, z, x, y, subdomains))
+            pending.add(ex.submit(fetch, tpl, z, x, y, subdomains, MAX_RETRIES,
+                                  stats, aimd, limiter))
 
     last_report = [t0]
+    recent = deque(maxlen=12)                   # (时间, done, 字节) 滑动窗口
     fatal = None
     try:
         top_up()
         while pending and fatal is None:
-            finished, pending = wait(pending, return_when=FIRST_COMPLETED)
+            # 带超时：窗口被 AIMD 调小后，主线程得及时看到新上限
+            finished, pending = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
             for fut in finished:
                 try:
-                    z, x, y, data = fut.result()
+                    z, x, y, data, err = fut.result()
                 except CancelledError:
+                    continue
+                except Exception as e:
+                    failed += 1
+                    done += 1
                     continue
                 done += 1
                 if data and is_image(data):
+                    aimd.record(True)
                     try:
                         wrote = sink.put(z, x, y, data)
                     except Exception as e:
@@ -1183,6 +1566,7 @@ def main():
                         break
                     if wrote:
                         saved += 1
+                        remaining_failed.pop((z, x, y), None)
                         if not tile_size:               # 首个成功样本，读真实像素尺寸
                             sz = image_size(data)
                             if sz:
@@ -1191,6 +1575,12 @@ def main():
                         skipped += 1                    # 本地已有，跳过
                 elif data:
                     rejected += 1                       # 200 但不是图片：错误页 / JSON
+                elif err and err[0] == "404":
+                    rejected += 1                       # 明确不存在，不算失败重试项
+                elif err and err[0] not in ("stopped",):
+                    failed += 1
+                    aimd.record(err[0] != "429")
+                    failed_log.add(z, x, y, err[0], err[1], MAX_RETRIES + 1)
                 else:
                     failed += 1
             if fatal is None:
@@ -1199,10 +1589,23 @@ def main():
             if now - last_report[0] >= 1.0 or done == total:
                 last_report[0] = now
                 el = max(now - t0, 1e-9)
-                rate = done / el
-                eta = (total - done) / rate if rate else 0
-                print(f"进度 {done}/{total}  写入 {saved}  跳过 {skipped}  "
-                      f"失败 {failed}  {rate:.0f} 张/秒  剩余约 {eta:.0f}s")
+                snap = stats.snapshot()
+                recent.append((now, done, snap["bytes"]))
+                dt = now - recent[0][0]
+                rate = (done - recent[0][1]) / dt if len(recent) > 1 and dt > 0 else done / el
+                eta = (total - done) / rate if rate > 0 else 0
+                mb = snap["bytes"] / el / 1048576.0
+                qsize = 0
+                qobj = getattr(sink, "q", None)
+                if qobj is not None:
+                    qsize = qobj.qsize()
+                print(f"进度 {done}/{total}  写 {saved}  跳 {skipped}  败 {failed}  "
+                      f"{rate:.0f} 张/秒 {mb:.2f} MB/s  "
+                      f"并发 {aimd.current()}/{concurrency}  "
+                      f"成功率 {snap['ok'] * 100 // max(snap['requests'], 1)}%  "
+                      f"429:{snap['r429']} 重试 {snap['retries']}  "
+                      f"p95 {snap['p95'] * 1000:.0f}ms  队列 {qsize}  "
+                      f"剩余约 {eta:.0f}s")
     except KeyboardInterrupt:
         interrupted = True
         _stop.set()
@@ -1241,12 +1644,21 @@ def main():
         print("        已停止下载；已完成的部分留在库里，重跑同一条命令会自动续传补齐。")
         sys.exit(1)
 
+    # 补下载结束后，把仍然失败的记录写回去（成功的已在收到瓦片时移除）
+    if retry_list is not None:
+        left = [r for k, r in remaining_failed.items()]
+        failed_log.rewrite(left)
+        print(f"  -> 失败记录已更新：还剩 {len(left)} 条")
+
     elapsed = max(time.time() - t0, 1e-9)
+    snap = stats.snapshot()
     tail = f"跳过 {skipped}，失败 {failed}"
     if filled:
         tail += f"，本地补齐 {filled}"
     if rejected:
-        tail += f"，非图片内容 {rejected}"
+        tail += f"，无内容(404/非图片) {rejected}"
+    if snap["requests"]:
+        tail += f"，请求 {snap['requests']}，429 {snap['r429']}，重试 {snap['retries']}"
     if interrupted:
         print(f"[已中断] 写入 {saved}，{tail}，进度 {done}/{total}，"
               f"耗时 {elapsed:.1f}s。输出：{os.path.abspath(out_dir)}")
@@ -1255,7 +1667,7 @@ def main():
               f"输出：{os.path.abspath(out_dir)}")
     else:
         print(f"完成：写入 {saved}，{tail}，总 {total}，"
-              f"耗时 {elapsed:.1f}s（{done/elapsed:.0f} 张/秒）。输出：{os.path.abspath(out_dir)}")
+              f"耗时 {elapsed:.1f}s（{done / elapsed:.0f} 张/秒）。输出：{os.path.abspath(out_dir)}")
 
     if saved > 0:
         if not tile_size:
@@ -1276,6 +1688,93 @@ def main():
             print("  也可以直接用 QGIS / GDAL 打开 .mbtiles")
         if interrupted:
             print("（按级别范围逐个下的话，前面级别的瓦片通常是完整的，可以直接看）")
+
+
+def main():
+    argv = sys.argv[1:]
+    # 打包后预览用：tile-download.exe --serve <输出目录> [--port 8000]
+    if "--serve" in argv:
+        i = argv.index("--serve")
+        target = argv[i + 1] if len(argv) > i + 1 else "."
+        port = 8000
+        if "--port" in argv:
+            j = argv.index("--port")
+            port = int(argv[j + 1]) if len(argv) > j + 1 else port
+        serve_mbtiles(target, port)
+        return
+
+    args = build_parser().parse_args(argv)
+    cfg = {}
+    if args.config:
+        with open(args.config, encoding="utf-8") as f:
+            cfg = json.load(f)
+
+    global MAX_RETRIES, TIMEOUT
+    if args.retries is not None:
+        MAX_RETRIES = args.retries
+    if args.timeout is not None:
+        TIMEOUT = args.timeout
+
+    if args.benchmark:
+        run_benchmark()
+        return
+
+    interactive = args.url is None
+
+    def pick(cli_val, key, default):
+        if cli_val is not None:
+            return cli_val
+        return cfg.get(key, default)
+
+    print("=== 底图瓦片下载 ===")
+    print("（运行中按 Ctrl+C 可随时中断，已下载的瓦片会保留）")
+
+    if interactive:
+        url = input_line("底图服务地址（含 {z}/{x}/{y}，可选 {s}）: ")
+        if not url:
+            print("地址不能为空，退出。")
+            sys.exit(1)
+        max_z = int(ask("最大级别", "18"))
+        min_z = int(ask("最小级别", "0"))
+        subs_text = input_line('子域（可选）格式 ["1","2","3"] 或 1,2,3，回车=默认: ')
+        concurrency = int(ask("并发线程数", str(CONCURRENCY)))
+        out_dir = ask("输出目录", ".")
+        mode = ask("输出格式 mbtiles/files/both", OUTPUT_MODE).strip().lower()
+        bbox_str = input_line("裁剪范围 经纬度(minlon,minlat,maxlon,maxlat)，回车=全球: ")
+        probe = PROBE_ENABLED and not args.no_probe
+    else:
+        url = args.url
+        max_z = int(pick(args.max_zoom, "max_zoom", 18))
+        min_z = int(pick(args.min_zoom, "min_zoom", 0))
+        subs_text = str(pick(args.subdomains, "subdomains", ""))
+        concurrency = int(pick(args.workers, "workers", CONCURRENCY))
+        out_dir = str(pick(args.output, "output", "."))
+        mode = str(pick(args.format, "format", OUTPUT_MODE)).strip().lower()
+        bbox_str = str(pick(args.bbox, "bbox", "") or "")
+        probe = PROBE_ENABLED and not args.no_probe and not cfg.get("no_probe")
+
+    subdomains = parse_subdomains(subs_text)
+    if mode not in ("mbtiles", "files", "both"):
+        print(f"  -> 不认识「{mode}」，按 {OUTPUT_MODE} 处理")
+        mode = OUTPUT_MODE
+
+    bbox = None
+    if bbox_str:
+        try:
+            bbox = tuple(float(v) for v in bbox_str.split(","))
+            if len(bbox) != 4:
+                raise ValueError
+        except Exception:
+            print("范围格式错误，按全球处理。")
+            bbox = None
+
+    _run_download({
+        "url": url, "max_z": max_z, "min_z": min_z, "subs": subdomains,
+        "workers": concurrency, "out": out_dir, "mode": mode, "bbox": bbox,
+        "rps": args.max_rps, "probe": probe,
+        "batch": args.batch_size, "qsize": args.queue_size, "qmb": args.queue_mb,
+        "retry_failed": args.retry_failed,
+    })
 
 
 def _hold_console():

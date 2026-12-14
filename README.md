@@ -124,6 +124,78 @@ MBTiles 是 GIS 通用格式，QGIS、GDAL、Mapbox 工具链都直接认。行�
 | `{y}` | 行号 |
 | `{s}` | 子域，每个线程固定取列表里的一个（轮询分配） |
 
+## 命令行模式（非交互）
+
+带 `--url` 就是全自动，不带就走交互模式。
+
+```bash
+python tile_download.py --url "https://tile.openstreetmap.org/{z}/{x}/{y}.png" \
+  --min-zoom 5 --max-zoom 12 --bbox 120.9,23.4,121.1,23.6 \
+  --workers 32 --output ./osm --format mbtiles --no-probe
+```
+
+| 参数 | 说明 |
+|---|---|
+| `--url` | 底图服务地址（给了就非交互） |
+| `--min-zoom` / `--max-zoom` | 级别范围 |
+| `--bbox` | `minlon,minlat,maxlon,maxlat` |
+| `--workers` | 最大并发数（也是自适应窗口的上限） |
+| `--max-rps` | 全局每秒请求上限，0 不限（重试请求也算） |
+| `--output` / `--format` | 输出目录、`mbtiles`/`files`/`both` |
+| `--batch-size` / `--queue-size` / `--queue-mb` | MBTiles 写入参数 |
+| `--timeout` / `--retries` | 单请求超时、重试次数 |
+| `--retry-failed` | 只补下载上次失败的瓦片 |
+| `--no-probe` | 关闭级别探测 |
+| `--config task.json` | JSON 配置，命令行参数优先 |
+| `--benchmark` | 本地跑一遍基准后退出 |
+
+配置文件长这样：
+
+```json
+{
+  "url": "https://example.com/{z}/{x}/{y}.png",
+  "min_zoom": 5,
+  "max_zoom": 12,
+  "bbox": "120.9,23.4,121.1,23.6",
+  "workers": 32,
+  "max_rps": 20,
+  "format": "mbtiles",
+  "output": "./tiles"
+}
+```
+
+## 自适应并发与限速
+
+并发不是越高越好。脚本在 `--workers` 之内自己调：
+
+- 稳定时慢慢加（加性增长，+1）
+- 遇到 429 直接减半，并触发**全局冷却**（所有线程一起等，不是各自重试打成风暴）
+- 429 优先遵守 `Retry-After`
+- 5xx 小幅收缩
+- 想硬控就加 `--max-rps`，令牌桶限制全部请求，重试也走它
+
+进度行会显示当前生效的并发：
+
+```
+进度 3864/185225  写 3864  跳 0  败 0  26 张/秒 0.05 MB/s  并发 12/32  成功率 99%  429:2 重试 5  p95 480ms  队列 120  剩余约 7000s
+```
+
+## 失败瓦片补下载
+
+3xx 重定向、5xx、429、超时、网络错误、空响应 这些会记进 `输出目录/failed_tiles.jsonl`：
+
+```json
+{"z": 12, "x": 3424, "y": 1771, "source": "a1b2c3d4", "kind": "503", "detail": "server error 503", "attempts": 4, "time": "..."}
+```
+
+补下载：
+
+```bash
+python tile_download.py --url "..." --output ./tiles --retry-failed
+```
+
+只处理可重试的失败项，成功后从记录里删除，下次不会重复补。404 不算失败（服务本来就没有这张），直接跳过。
+
 ## 输出结构
 
 `mbtiles` 模式（默认）：

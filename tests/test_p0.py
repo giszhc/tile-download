@@ -289,8 +289,8 @@ class TestDrainPending(unittest.TestCase):
         sink = T.MBTilesSink(db, ".png")
 
         ex = ThreadPoolExecutor(max_workers=1)
-        done1 = Future(); done1.set_result((0, 1, 1, make_png()))
-        done2 = Future(); done2.set_result((0, 2, 2, make_png()))
+        done1 = Future(); done1.set_result((0, 1, 1, make_png(), None))
+        done2 = Future(); done2.set_result((0, 2, 2, make_png(), None))
         pending_run = Future()                 # 未完成，应被取消
         ex.submit(time.sleep, 5)               # 占住唯一的 worker
 
