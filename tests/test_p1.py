@@ -211,5 +211,54 @@ class TestCLI(unittest.TestCase):
         self.assertIn("张/秒", out)
 
 
+class TestBatch(unittest.TestCase):
+    """配置文件 tasks 数组：一个进程顺序跑多个任务，各自输出目录。"""
+
+    def setUp(self):
+        self.srv = Server()
+        self.tmp = tempfile.mkdtemp(prefix="td-batch-")
+
+    def tearDown(self):
+        self.srv.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _cfg(self):
+        return {
+            "defaults": {"bbox": "0,0,0.02,0.02", "max_zoom": 2, "workers": 4,
+                         "no_probe": True},
+            "tasks": [
+                {"name": "a", "url": self.srv.url, "output": os.path.join(self.tmp, "a")},
+                {"name": "b", "url": self.srv.url, "output": os.path.join(self.tmp, "b")},
+            ],
+        }
+
+    def test_batch_runs_all_tasks(self):
+        cfg = os.path.join(self.tmp, "tasks.json")
+        with open(cfg, "w", encoding="utf-8") as f:
+            json.dump(self._cfg(), f)
+        rc, out = run_cli(["--config", cfg], timeout=180)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("批量任务：2 个", out)
+        self.assertIn("批量结束：成功 2/2", out)
+        for d in ("a", "b"):
+            db = [f for f in os.listdir(os.path.join(self.tmp, d)) if f.endswith(".mbtiles")]
+            self.assertEqual(len(db), 1, f"{d} 应有 mbtiles")
+            conn = sqlite3.connect(os.path.join(self.tmp, d, db[0]))
+            n = conn.execute("SELECT COUNT(*) FROM tiles").fetchone()[0]
+            conn.close()
+            self.assertGreater(n, 0)
+
+    def test_batch_failure_does_not_stop_others(self):
+        c = self._cfg()
+        c["tasks"][0]["url"] = "http://127.0.0.1:1/{z}/{x}/{y}.png"   # 连不上
+        cfg = os.path.join(self.tmp, "tasks.json")
+        with open(cfg, "w", encoding="utf-8") as f:
+            json.dump(c, f)
+        rc, out = run_cli(["--config", cfg], timeout=180)
+        self.assertNotEqual(rc, 0, "有失败任务应返回非零")
+        self.assertIn("成功 1/2", out)
+        self.assertIn("批量结束", out)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

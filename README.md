@@ -196,6 +196,43 @@ python tile_download.py --url "..." --output ./tiles --retry-failed
 
 只处理可重试的失败项，成功后从记录里删除，下次不会重复补。404 不算失败（服务本来就没有这张），直接跳过。
 
+## 批量任务
+
+多个地址要一起下载，写进一个配置文件，一个进程顺序跑完：
+
+```json
+{
+  "defaults": {
+    "bbox": "96.101,18.082,129.061,45.125",
+    "max_zoom": 19,
+    "workers": 32,
+    "max_rps": 10
+  },
+  "tasks": [
+    {"name": "bc0007", "url": "https://example.com/a?img=bc0007-{z}-{x}-{y}", "output": "F:/tiles/bc0007"},
+    {"name": "bc0008", "url": "https://example.com/a?img=bc0008-{z}-{x}-{y}", "output": "F:/tiles/bc0008"}
+  ]
+}
+```
+
+```bash
+python tile_download.py --config tasks.json
+```
+
+- `defaults` 是公共参数，`tasks` 每项里的同名字段覆盖它
+- 每个任务有自己的输出目录、线程池、限速器，互不干扰
+- 单个任务失败（连不上、全部失败、写库出错）不影响后面的，最后汇总；有失败则退出码 1
+- 约定：批量任务不再问「数量很大，确认继续」—— 配置写明了就是授权
+- 每个任务可写：`url` / `output` / `name` / `bbox` / `min_zoom` / `max_zoom` / `workers` / `max_rps` / `subdomains` / `format` / `no_probe` / `batch_size` / `queue_size` / `queue_mb`
+
+> 各任务的并发预算不共享：默认 2 个任务各 32 并发，等于对服务端 64。同一个服务尽量只留一个任务，或把每个任务的 `workers` 调低。
+
+**不想升级也可以**：用命令行循环逐个调用即可（每个任务一个不同输出目录）。
+
+```bat
+for %u in (bc0007 bc0008 bc0009) do tile-download.exe --url "https://example.com/a?img=%u-{z}-{x}-{y}" --bbox 96.101,18.082,129.061,45.125 --output F:\tiles\%u
+```
+
 ## 输出结构
 
 `mbtiles` 模式（默认）：

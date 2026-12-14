@@ -1468,7 +1468,7 @@ def _run_download(o):
             x0, x1, y0, y1 = tile_range_for_bbox(bbox, z)
             total += (x1 - x0 + 1) * (y1 - y0 + 1)
     print(f"预计约 {total:,} 张瓦片（{min_z}–{max_z} 级）。")
-    if total > 1_000_000:
+    if total > 1_000_000 and not o.get("auto_yes"):
         if ask_yes("数量很大，确认继续？") != "y":
             print("已取消。")
             sys.exit(0)
@@ -1688,6 +1688,83 @@ def _run_download(o):
             print("  也可以直接用 QGIS / GDAL 打开 .mbtiles")
         if interrupted:
             print("（按级别范围逐个下的话，前面级别的瓦片通常是完整的，可以直接看）")
+    return {"saved": saved, "failed": failed, "skipped": skipped, "total": total}
+
+
+def _batch_options(job):
+    """把批量任务的一个对象转成 _run_download 要的字典。"""
+    bbox_s = str(job.get("bbox", "") or "")
+    bbox = None
+    if bbox_s:
+        try:
+            bbox = tuple(float(v) for v in bbox_s.split(","))
+            if len(bbox) != 4:
+                bbox = None
+        except Exception:
+            bbox = None
+    mode = str(job.get("format", OUTPUT_MODE)).strip().lower()
+    if mode not in ("mbtiles", "files", "both"):
+        mode = OUTPUT_MODE
+    return {
+        "url": job["url"],
+        "max_z": int(job.get("max_zoom", 18)),
+        "min_z": int(job.get("min_zoom", 0)),
+        "subs": parse_subdomains(str(job.get("subdomains", ""))),
+        "workers": int(job.get("workers", CONCURRENCY)),
+        "out": str(job.get("output", ".")),
+        "mode": mode,
+        "bbox": bbox,
+        "rps": float(job.get("max_rps", 0)),
+        "probe": PROBE_ENABLED and not bool(job.get("no_probe", False)),
+        "batch": int(job.get("batch_size", MB_BATCH)),
+        "qsize": int(job.get("queue_size", 8192)),
+        "qmb": int(job.get("queue_mb", 64)),
+        "retry_failed": bool(job.get("retry_failed", False)),
+        "auto_yes": True,                 # 配置文件写明了就是授权，不再问确认
+    }
+
+
+def run_batch(cfg):
+    """批量模式：配置文件里的 tasks 数组，一个进程顺序跑完。
+
+    每个任务自己的输出目录、自己的线程池和限速器（不共享并发预算），
+    单个任务失败不影响后面的，最后汇总；有失败则退出码 1。
+    """
+    tasks = cfg.get("tasks") or []
+    if not isinstance(tasks, list) or not tasks:
+        print("配置文件里 tasks 为空。")
+        sys.exit(1)
+    defaults = cfg.get("defaults") or {}
+    print(f"=== 批量任务：{len(tasks)} 个 ===")
+    ok = 0
+    bad = []
+    for i, t in enumerate(tasks, 1):
+        job = dict(defaults)
+        job.update(t or {})
+        name = job.get("name") or f"task{i}"
+        if not job.get("url"):
+            bad.append((name, "缺少 url"))
+            continue
+        print(f"\n[{i}/{len(tasks)}] {name}")
+        try:
+            res = _run_download(_batch_options(job)) or {}
+            if res.get("failed", 0) > 0 and res.get("saved", 0) == 0:
+                bad.append((name, f"全部失败（{res['failed']} 张）"))
+            else:
+                ok += 1
+        except SystemExit as e:
+            code = e.code if isinstance(e.code, int) else 1
+            if code == 0:
+                ok += 1               # 被确认取消不算失败
+            else:
+                bad.append((name, f"退出码 {code}"))
+        except Exception as e:
+            bad.append((name, f"{type(e).__name__}: {e}"))
+    print(f"\n=== 批量结束：成功 {ok}/{len(tasks)} ===")
+    for name, why in bad:
+        print(f"  - {name}：{why}")
+    if bad:
+        sys.exit(1)
 
 
 def main():
@@ -1717,6 +1794,11 @@ def main():
 
     if args.benchmark:
         run_benchmark()
+        return
+
+    # 批量：配置文件带 tasks 数组、又没给单任务 --url
+    if args.url is None and isinstance(cfg.get("tasks"), list):
+        run_batch(cfg)
         return
 
     interactive = args.url is None
