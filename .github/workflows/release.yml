@@ -30,6 +30,10 @@ jobs:
           - os: macos-latest
             label: macos-arm64
             asset: tile-download-macos-arm64.tar.gz
+          # macos-13 已于 2025-12-04 退役，Intel 改用 macos-15-intel（免费标准 x86_64 runner）
+          - os: macos-15-intel
+            label: macos-x64
+            asset: tile-download-macos-x64.tar.gz
 
     steps:
       - uses: actions/checkout@v4

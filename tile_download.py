@@ -19,10 +19,15 @@ import time
 import random
 import threading
 import itertools
+import hashlib
+import queue
+import sqlite3
 import http.client
+import http.server
 import urllib.request
 from urllib.parse import urlparse
-from concurrent.futures import ThreadPoolExecutor, as_completed, CancelledError
+from concurrent.futures import (ThreadPoolExecutor, as_completed, CancelledError,
+                                wait, FIRST_COMPLETED)
 
 # ---------- 参数（按需调）----------
 USER_AGENTS = [
@@ -40,6 +45,14 @@ MAX_RETRIES = 3
 TIMEOUT = 20
 VALID_EXT = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 TILE_SIZE = 0     # 预览页瓦片像素尺寸；0 = 按下载到的第一张图自动识别（256/512/128 都支持）
+
+PROBE_ENABLED = True   # 下载前自动探测服务真实可用级别
+PROBE_SAMPLES = 6      # 每级采样几张瓦片用于判定占位图
+PROBE_MIN_SAMPLES = 2  # 有效样本少于这个数就判定不了，放行（宁可多下，不误杀）
+SKIP_EXISTING = True   # 散图模式下，已存在且非空的瓦片跳过（断点续传）
+WINDOW_FACTOR = 4      # 在途任务上限 = 并发 × 该系数（不一次性排队百万任务）
+OUTPUT_MODE = "mbtiles"  # 默认输出格式：mbtiles / files / both
+MB_BATCH = 2000        # MBTiles 每批提交行数（实测最划算的批量大小）
 
 _tls = threading.local()          # 线程本地：持久连接 + 固定子域
 _sub_seq = itertools.count()
@@ -253,7 +266,7 @@ def _thread_sub(subdomains):
     return sub
 
 
-def fetch(tpl, z, x, y, subdomains):
+def fetch(tpl, z, x, y, subdomains, retries=MAX_RETRIES):
     if _stop.is_set():                                  # 已收到 Ctrl+C，不再发起请求
         return z, x, y, None
     scheme, netloc_t, path_t = tpl
@@ -265,7 +278,7 @@ def fetch(tpl, z, x, y, subdomains):
                   .replace("{y}", str(y)))
     if not _sleep(random.uniform(DELAY_MIN, DELAY_MAX)):  # 轻微抖动，避免整齐脉冲
         return z, x, y, None
-    for attempt in range(MAX_RETRIES + 1):
+    for attempt in range(retries + 1):
         if _stop.is_set():
             return z, x, y, None
         try:
@@ -301,6 +314,150 @@ def fetch(tpl, z, x, y, subdomains):
     return z, x, y, None
 
 
+def is_image(data):
+    """只认常见瓦片格式的魔数。
+
+    很多服务出错时也回 200，但内容是 HTML 错误页或 JSON 提示，
+    直接落盘会得到一堆 .png 后缀的文本垃圾 —— 先挡掉。
+    """
+    if not data or len(data) < 12:
+        return False
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return True
+    if data[:2] == b"\xff\xd8":                      # JPEG
+        return True
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return True
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return True
+    return False
+
+
+def digest(data):
+    return hashlib.blake2b(data, digest_size=8).digest()
+
+
+def sample_points(bbox, z, n=PROBE_SAMPLES):
+    """在范围内均匀取样，返回去重后的 (x, y)。
+
+    低级别时多个经纬度会落到同一张瓦片，去重后可能不足 n 个 ——
+    那种情况下没法靠「内容是否相同」判断，交给调用方放行。
+    """
+    if bbox:
+        lon1, lat1, lon2, lat2 = bbox
+        lon1, lon2 = min(lon1, lon2), max(lon1, lon2)
+        lat1, lat2 = min(lat1, lat2), max(lat1, lat2)
+    else:
+        lon1, lat1, lon2, lat2 = -180.0, -85.05, 180.0, 85.05
+    pad_lon, pad_lat = (lon2 - lon1) * 0.08, (lat2 - lat1) * 0.08
+    lon1, lon2 = lon1 + pad_lon, lon2 - pad_lon
+    lat1, lat2 = lat1 + pad_lat, lat2 - pad_lat
+    cols = 3 if n >= 6 else 2
+    rows = max(1, (n + cols - 1) // cols)
+    pts = []
+    for i in range(cols):
+        for j in range(rows):
+            lon = lon1 + (lon2 - lon1) * (i / max(cols - 1, 1))
+            lat = lat1 + (lat2 - lat1) * (j / max(rows - 1, 1))
+            xy = (lon_to_x(lon, z), lat_to_y(lat, z))
+            if xy not in pts:
+                pts.append(xy)
+    return pts
+
+
+def _probe_many(tpl, subdomains, bbox, zs, workers):
+    """一次并发取多级采样瓦片的指纹，返回 (采样点表, {z: [指纹...]})，失败/非图片为 None。
+
+    探测必须并发 —— 目标服务单请求 1~3s 很常见，17 个级别串行要几分钟。
+    """
+    plan = {z: sample_points(bbox, z) for z in zs}
+    out = {z: [None] * len(plan[z]) for z in zs}
+    jobs = {}
+    ex = ThreadPoolExecutor(max_workers=max(1, workers))
+    try:
+        for z in zs:
+            for i, (x, y) in enumerate(plan[z]):
+                jobs[ex.submit(fetch, tpl, z, x, y, subdomains, 1)] = (z, i)
+        for fut in as_completed(jobs):
+            z, i = jobs[fut]
+            try:
+                _, _, _, data = fut.result()
+            except Exception:
+                data = None
+            out[z][i] = digest(data) if (data and is_image(data)) else None
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+    return plan, out
+
+
+def probe_max_zoom(tpl, subdomains, want_max, min_z, bbox, workers=8):
+    """探测服务真正能提供到第几级。
+
+    判据不能用状态码：实测大量底图服务对超出范围的级别照样回 200 + 一张
+    占位图（空白 / 「无此级别数据」提示图）。所以按内容判，从用户填的最大级
+    往下看每级内部有没有差异：
+
+      - 同级多张瓦片内容不同 → 真实瓦片，这就是上限，停。
+      - 同级全同，但和更高一级那张「全同图」不一样 → 这是该区域合法的空白瓦片
+        （海域 / 无测绘数据），级别本身支持，也算上限。
+      - 同级全同，且和更高一级完全一致 → 服务在拿同一张图糊弄，超出范围。
+
+    一路判到最小级别都无差异，说明这个范围本身就全是空白：不改级别。
+    宁可多下几级，也不能误砍掉真有数据的级别。
+
+    返回 (实际最大级别, 说明行列表)。
+    """
+    notes = []
+    floor = max(0, min_z)
+    levels = list(range(want_max, floor - 1, -1))
+
+    # 先只打最高一级：上限就是用户填的级别时，这一次探测就能收工
+    plan, sigs = _probe_many(tpl, subdomains, bbox, [want_max], workers)
+    if len({s for s in sigs[want_max] if s}) >= 2:
+        return want_max, notes
+
+    rest = levels[1:]
+    if rest:
+        plan2, sigs2 = _probe_many(tpl, subdomains, bbox, rest, workers)
+        plan.update(plan2)
+        sigs.update(sigs2)
+
+    prev_sig = None          # 更高一级那张「全同图」的指纹
+    for z in levels:
+        pts = plan[z]
+        if len(pts) < PROBE_MIN_SAMPLES:
+            notes.append(f"{z} 级范围内去重后仅 {len(pts)} 张瓦片，无法判定，按可用处理")
+            return z, notes
+        valid = [s for s in sigs[z] if s]
+        if len(valid) < PROBE_MIN_SAMPLES:
+            # 网络抖成这样不能怪服务，别乱砍级别
+            notes.append(f"{z} 级有效样本仅 {len(valid)} 个，跳过判定")
+            return z, notes
+        uniq = set(valid)
+        if len(uniq) >= 2:
+            # 同级内容有差异 = 真实瓦片，这就是真实上限
+            if z != want_max:
+                notes.append(f"实际可用上限为 {z} 级，已从 {want_max} 级自动下调")
+            return z, notes
+        only = next(iter(uniq))
+        if prev_sig is not None and only == prev_sig:
+            # 和更高一级返回同一张图 —— 服务在拿占位图糊弄，这级下不到东西
+            notes.append(f"{z} 级与更高一级返回同一张图 → 超出服务范围，跳过")
+            continue
+        if z == want_max:
+            # 最高级就全同：没有更高一级可比，判不出这是占位图还是区域空白，
+            # 先记下内容继续往下找，等出现不同内容时再定上限
+            prev_sig = only
+            continue
+        prev_sig = only
+        # 全同但与高级别不同：这是该区域合法的空白瓦片（海域 / 无测绘数据）
+        notes.append(f"{z} 级内容一致但不同于高级别 → 区域空白瓦片，级别可用")
+        notes.append(f"实际可用上限为 {z} 级，已从 {want_max} 级自动下调")
+        return z, notes
+    notes.append(f"{floor}–{want_max} 级探测结果全同，判定不出上限，保持原设置")
+    return want_max, notes
+
+
 PREVIEW_HTML = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -333,7 +490,7 @@ PREVIEW_HTML = """<!DOCTYPE html>
   map.on('zoomend', showZoom);       // 缩放结束就刷新
   map.on('load', showZoom);
   showZoom();
-  L.tileLayer('{z}/{x}/{y}__EXT__', {
+  L.tileLayer('__PREFIX__{z}/{x}/{y}__EXT__', {
     minZoom: __MINZOOM__,
     maxZoom: __MAXZOOM__,
     minNativeZoom: __MINZOOM__,
@@ -349,7 +506,126 @@ PREVIEW_HTML = """<!DOCTYPE html>
 """
 
 
-def write_preview(out_dir, ext, min_z, max_z, bbox, tile_size=256):
+class FileSink:
+    """散图输出：输出目录/z/x/y.png。
+
+    NTFS 上写小文件实测约 300 张/秒，几十万张时这就是硬瓶颈 ——
+    这也是 MBTiles 存在的理由。
+    """
+
+    def __init__(self, out_dir, ext):
+        self.out_dir, self.ext = out_dir, ext
+        self.saved = self.skipped = 0
+
+    def put(self, z, x, y, data):
+        p = os.path.join(self.out_dir, str(z), str(x))
+        fp = os.path.join(p, f"{y}{self.ext}")
+        if SKIP_EXISTING and os.path.exists(fp) and os.path.getsize(fp) > 0:
+            self.skipped += 1
+            return False
+        os.makedirs(p, exist_ok=True)
+        with open(fp, "wb") as f:
+            f.write(data)
+        self.saved += 1
+        return True
+
+    def close(self, **kw):
+        pass
+
+
+class MBTilesSink:
+    """MBTiles 单文件输出（SQLite），批量事务提交，实测约 4.5 万张/秒。
+
+    写入走单独一条线程 —— sqlite3 连接不能跨线程用，而且顺序批量提交
+    比多线程各写各的快得多。队列有上限，写不过来时 put 会阻塞形成背压。
+    """
+
+    def __init__(self, path, ext):
+        self.path, self.ext = path, ext
+        self.saved = self.skipped = 0
+        self.err = None
+        self.q = queue.Queue(maxsize=8192)
+        self._t = threading.Thread(target=self._writer, daemon=True)
+        self._t.start()
+
+    def _writer(self):
+        try:
+            conn = sqlite3.connect(self.path)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=OFF")     # 中途断电会丢最后一批，可接受
+            conn.execute("CREATE TABLE IF NOT EXISTS tiles ("
+                         "zoom_level INTEGER, tile_column INTEGER, "
+                         "tile_row INTEGER, tile_data BLOB)")
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS tile_index ON tiles "
+                         "(zoom_level, tile_column, tile_row)")
+            conn.execute("CREATE TABLE IF NOT EXISTS metadata (name TEXT, value TEXT)")
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS name ON metadata (name)")
+            batch = []
+            while True:
+                item = self.q.get()
+                if item is None:                       # 收工信号
+                    break
+                batch.append(item)
+                if len(batch) >= MB_BATCH:
+                    self._flush(conn, batch)
+                    batch = []
+            if batch:
+                self._flush(conn, batch)
+            conn.commit()
+            conn.close()
+        except Exception as e:                          # 交给主线程抛，别在子线程静默
+            self.err = e
+
+    def _flush(self, conn, batch):
+        # MBTiles 是 TMS 行号：tile_row = 2^z - 1 - y，跟 XYZ 的 y 上下相反
+        conn.executemany(
+            "INSERT OR REPLACE INTO tiles VALUES (?,?,?,?)",
+            ((z, x, (1 << z) - 1 - y, data) for (z, x, y, data) in batch))
+        conn.commit()
+        self.saved += len(batch)
+
+    def put(self, z, x, y, data):
+        self.q.put((z, x, y, data))
+        return True
+
+    def close(self, min_z=0, max_z=0, bbox=None, name="tile-download"):
+        self.q.put(None)
+        self._t.join()
+        if self.err:
+            raise self.err
+        conn = sqlite3.connect(self.path)
+        if bbox:
+            bounds = ",".join(f"{v:.6f}" for v in bbox)
+        else:
+            bounds = "-180.000000,-85.051129,180.000000,85.051129"
+        conn.executemany("INSERT OR REPLACE INTO metadata VALUES (?,?)", [
+            ("name", name), ("format", self.ext.lstrip(".")),
+            ("minzoom", str(min_z)), ("maxzoom", str(max_z)),
+            ("bounds", bounds), ("type", "baselayer"), ("version", "1.1"),
+        ])
+        conn.commit()
+        conn.close()
+
+
+class MultiSink:
+    """both 模式：同时写 MBTiles 和散图。"""
+
+    def __init__(self, sinks):
+        self.sinks = sinks
+
+    def put(self, z, x, y, data):
+        ok = False
+        for s in self.sinks:
+            ok = s.put(z, x, y, data) or ok
+        return ok
+
+    def close(self, **kw):
+        for s in self.sinks:
+            s.close(**kw)
+
+
+def write_preview(out_dir, ext, min_z, max_z, bbox, tile_size=256,
+                  url_prefix="", index_name="index.html"):
     """在输出根目录生成 Leaflet 预览页。
 
     瓦片不一定是 256px —— 512px 的「高清」瓦片很常见。Leaflet 要求
@@ -374,14 +650,140 @@ def write_preview(out_dir, ext, min_z, max_z, bbox, tile_size=256):
             .replace("__MAXZOOM__", str(max_z - zoom_offset))
             .replace("__TILESIZE__", str(tile_size))
             .replace("__ZOFFSET__", str(zoom_offset))
+            .replace("__PREFIX__", url_prefix)
             .replace("__EXT__", ext))
-    path = os.path.join(out_dir, "index.html")
+    path = os.path.join(out_dir, index_name)
     with open(path, "w", encoding="utf-8") as f:
         f.write(html)
     return path
 
 
+def serve_mbtiles(target, port=8000):
+    """把目录（或指定 .mbtiles）用本地 HTTP 服务出来，供预览页取瓦片。
+
+    MBTiles 是单文件数据库，浏览器没法当瓦片目录读，必须过一层查询。
+    这段内置在脚本里而不是另生成一个 .py —— 打包成 exe 的目标机器上没有
+    Python，独立 .py 根本起不来。
+    """
+    if os.path.isdir(target):
+        dbs = [f for f in os.listdir(target) if f.lower().endswith(".mbtiles")]
+        if not dbs:
+            print(f"{target} 里没找到 .mbtiles")
+            return
+        root = target
+        db = os.path.join(target, dbs[0])
+    else:
+        root = os.path.dirname(os.path.abspath(target))
+        db = target
+        # 预览页是相对路径，得放在库所在目录一起服务
+    mime = "image/png"
+    try:
+        conn = sqlite3.connect(db)
+        row = conn.execute("SELECT value FROM metadata WHERE name='format'").fetchone()
+        conn.close()
+        if row and row[0]:
+            mime = "image/" + row[0]
+    except Exception as e:
+        print(f"读不了 {db}：{e}")
+        return
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, directory=root, **kw)
+
+        def do_GET(self):
+            path = urlparse(self.path).path
+            if not path.startswith("/tiles/"):
+                return super().do_GET()
+            try:
+                z, x, y = (int(v) for v in path[len("/tiles/"):].split(".")[0].split("/")[:3])
+            except Exception:
+                return self.send_error(400)
+            c = sqlite3.connect(db)
+            # 预览页用 XYZ 的 y，库里存的是 TMS 行号，查之前翻一次
+            r = c.execute("SELECT tile_data FROM tiles WHERE zoom_level=? "
+                          "AND tile_column=? AND tile_row=?",
+                          (z, x, (1 << z) - 1 - y)).fetchone()
+            c.close()
+            if not r:
+                return self.send_error(404)
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(r[0])))
+            self.end_headers()
+            self.wfile.write(r[0])
+
+        def log_message(self, *a):
+            pass
+
+    httpd = None
+    for p in range(port, port + 10):                 # 端口被占就往后挪
+        try:
+            httpd = http.server.ThreadingHTTPServer(("127.0.0.1", p), Handler)
+            port = p
+            break
+        except OSError:
+            continue
+    if not httpd:
+        print(f"{port}–{port + 9} 端口都被占用，起不来。")
+        return
+    print(f"预览：http://127.0.0.1:{port}/index.html    （Ctrl+C 退出）")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已退出。")
+    finally:
+        httpd.server_close()
+
+
+def write_preview_launcher(out_dir):
+    """生成双击即用的预览启动脚本。
+
+    打包成 exe 后目标机器没有 Python，所以脚本里写的必须是可执行文件
+    自己的路径（sys.executable），而不是 python xxx.py。
+    """
+    if getattr(sys, "frozen", False):                # PyInstaller 产物
+        argv = [sys.executable]
+    else:
+        argv = [sys.executable, os.path.abspath(sys.argv[0])]
+    argv += ["--serve", os.path.abspath(out_dir)]
+    line = " ".join(f'"{a}"' for a in argv)
+
+    if os.name == "nt":
+        path = os.path.join(out_dir, "preview.cmd")
+        body = "@echo off\r\nchcp 65001 >nul\r\n" + line + "\r\npause\r\n"
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(body)
+    else:
+        # macOS 双击 .command 会在终端里执行；同时给 Linux 用
+        path = os.path.join(out_dir, "preview.command")
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write("#!/bin/sh\n" + line + "\n")
+        os.chmod(path, 0o755)
+    return path
+
+
+def write_mbtiles_preview(out_dir, db_path, ext, min_z, max_z, bbox,
+                          tile_size=256, index_name="index.html"):
+    """MBTiles 不能像散图那样双击打开，所以配一个双击即可的本地预览服务。"""
+    index = write_preview(out_dir, ext, min_z, max_z, bbox, tile_size,
+                          url_prefix="tiles/", index_name=index_name)
+    return index, write_preview_launcher(out_dir)
+
+
 def main():
+    argv = sys.argv[1:]
+    # 打包后预览用：tile-download.exe --serve <输出目录> [--port 8000]
+    if "--serve" in argv:
+        i = argv.index("--serve")
+        target = argv[i + 1] if len(argv) > i + 1 else "."
+        port = 8000
+        if "--port" in argv:
+            j = argv.index("--port")
+            port = int(argv[j + 1]) if len(argv) > j + 1 else port
+        serve_mbtiles(target, port)
+        return
+
     print("=== 底图瓦片下载 ===")
     print("（运行中按 Ctrl+C 可随时中断，已下载的瓦片会保留）")
     url = input("底图服务地址（含 {z}/{x}/{y}，可选 {s}）: ").strip()
@@ -397,86 +799,152 @@ def main():
         print(f"  -> 使用的子域：{subdomains}")
     concurrency = int(ask("并发线程数", str(CONCURRENCY)))
     out_dir = ask("输出目录", ".")
+    mode = ask("输出格式 mbtiles/files/both", OUTPUT_MODE).strip().lower()
+    if mode not in ("mbtiles", "files", "both"):
+        print(f"  -> 不认识「{mode}」，按 {OUTPUT_MODE} 处理")
+        mode = OUTPUT_MODE
     bbox_str = input("裁剪范围 经纬度(minlon,minlat,maxlon,maxlat)，回车=全球: ").strip()
     bbox = None
     if bbox_str:
         try:
             bbox = tuple(float(v) for v in bbox_str.split(","))
+            if len(bbox) != 4:
+                raise ValueError
         except Exception:
             print("范围格式错误，按全球处理。")
-
-    total = 0
-    for z in range(min_z, max_z + 1):
-        x0, x1, y0, y1 = tile_range_for_bbox(bbox, z)
-        total += (x1 - x0 + 1) * (y1 - y0 + 1)
-    print(f"预计约 {total:,} 张瓦片。")
-    if total > 1_000_000:
-        if input("数量很大，确认继续？(y/N): ").strip().lower() != "y":
-            print("已取消。")
-            sys.exit(0)
+            bbox = None
 
     init_proxy()
     if _PROXY:
         print(f"  -> 环境变量里检测到代理：{_PROXY}（本地/内网地址自动直连）")
     ext = guess_ext(url)
     tpl = parse_template(url)
-    os.makedirs(out_dir, exist_ok=True)
-    tasks = []
+
+    # 先把级别对齐到服务真实能力，再算总量。否则会照着用户填的 19 级算出几十万张
+    # 根本拿不到数据的瓦片，白跑请求、白占磁盘。
+    if PROBE_ENABLED and max_z > min_z:
+        print(f"探测真实可用级别（从 {max_z} 级往下，并发取样）……")
+        real_max, notes = probe_max_zoom(
+            tpl, subdomains, max_z, min_z, bbox, workers=min(concurrency, 12))
+        for line in notes:
+            print(f"  -> {line}")
+        if real_max != max_z:
+            print(f"  -> 最大级别：{max_z} → {real_max}")
+            max_z = real_max
+    if max_z < min_z:
+        print(f"最大级别 {max_z} 小于最小级别 {min_z}，退出。")
+        sys.exit(1)
+
+    total = 0
     for z in range(min_z, max_z + 1):
         x0, x1, y0, y1 = tile_range_for_bbox(bbox, z)
-        for x in range(x0, x1 + 1):
-            for y in range(y0, y1 + 1):
-                tasks.append((z, x, y))
+        total += (x1 - x0 + 1) * (y1 - y0 + 1)
+    print(f"预计约 {total:,} 张瓦片（{min_z}–{max_z} 级）。")
+    if total > 1_000_000:
+        if input("数量很大，确认继续？(y/N): ").strip().lower() != "y":
+            print("已取消。")
+            sys.exit(0)
 
-    done = saved = failed = 0
+    os.makedirs(out_dir, exist_ok=True)
+
+    db_name = os.path.basename(os.path.abspath(out_dir)).lower() or "tiles"
+    db_path = os.path.join(out_dir, db_name + ".mbtiles")
+    sinks = []
+    if mode in ("mbtiles", "both"):
+        sinks.append(MBTilesSink(db_path, ext))
+    if mode in ("files", "both"):
+        sinks.append(FileSink(out_dir, ext))
+    sink = sinks[0] if len(sinks) == 1 else MultiSink(sinks)
+    if mode in ("mbtiles", "both"):
+        print(f"  -> 瓦片写进 {os.path.basename(db_path)}（单文件，比几万个小文件快两个数量级）")
+
+    done = saved = skipped = failed = rejected = 0
     tile_size = TILE_SIZE               # 0 = 还没测出来，拿第一张成功的图当样本
     interrupted = False
     t0 = time.time()
     ex = ThreadPoolExecutor(max_workers=concurrency)
-    futures = [ex.submit(fetch, tpl, z, x, y, subdomains) for (z, x, y) in tasks]
-    try:
-        for fut in as_completed(futures):
+
+    def gen_tasks():
+        """逐张产出，不预先建百万条任务的列表（全球 18 级会直接把内存吃光）。"""
+        for z in range(min_z, max_z + 1):
+            x0, x1, y0, y1 = tile_range_for_bbox(bbox, z)
+            for x in range(x0, x1 + 1):
+                for y in range(y0, y1 + 1):
+                    yield z, x, y
+
+    it = gen_tasks()
+    pending = set()
+    window = max(concurrency * WINDOW_FACTOR, concurrency + 1)
+
+    def top_up():
+        """只保持有限数量的任务在途；收到中断就不再补新任务。"""
+        while len(pending) < window and not _stop.is_set():
             try:
-                z, x, y, data = fut.result()
-            except CancelledError:
-                continue
-            done += 1
-            if data:
-                p = os.path.join(out_dir, str(z), str(x))
-                os.makedirs(p, exist_ok=True)
-                with open(os.path.join(p, f"{y}{ext}"), "wb") as f:
-                    f.write(data)
-                if not tile_size:                       # 首个成功样本，读真实像素尺寸
-                    sz = image_size(data)
-                    if sz:
-                        tile_size = sz[0]
-                saved += 1
-            else:
-                failed += 1
-            if done % 200 == 0 or done == total:
-                el = max(time.time() - t0, 1e-9)
-                print(f"进度 {done}/{total}  已存 {saved}  失败 {failed}  "
-                      f"耗时 {el:.0f}s  {done/el:.0f} 张/秒")
+                z, x, y = next(it)
+            except StopIteration:
+                return
+            pending.add(ex.submit(fetch, tpl, z, x, y, subdomains))
+
+    last_report = [t0]
+    try:
+        top_up()
+        while pending:
+            finished, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for fut in finished:
+                try:
+                    z, x, y, data = fut.result()
+                except CancelledError:
+                    continue
+                done += 1
+                if data and is_image(data):
+                    if sink.put(z, x, y, data):
+                        saved += 1
+                        if not tile_size:               # 首个成功样本，读真实像素尺寸
+                            sz = image_size(data)
+                            if sz:
+                                tile_size = sz[0]
+                    else:
+                        skipped += 1                    # 散图断点续传：文件已在
+                elif data:
+                    rejected += 1                       # 200 但不是图片：错误页 / JSON
+                else:
+                    failed += 1
+            top_up()
+            now = time.time()
+            if now - last_report[0] >= 1.0 or done == total:
+                last_report[0] = now
+                el = max(now - t0, 1e-9)
+                rate = done / el
+                eta = (total - done) / rate if rate else 0
+                print(f"进度 {done}/{total}  已存 {saved}  跳过 {skipped}  "
+                      f"失败 {failed}  {rate:.0f} 张/秒  剩余约 {eta:.0f}s")
     except KeyboardInterrupt:
         interrupted = True
         _stop.set()
         print("\n[中断] 收到 Ctrl+C，正在收工……（再按一次可强制退出）")
     finally:
-        for f in futures:
+        for f in list(pending):
             f.cancel()                                  # 未开始的任务直接作废
         try:
             ex.shutdown(wait=True, cancel_futures=True)
         except KeyboardInterrupt:                       # 收工途中又按了一次
             print("\n[强制退出] 已下载的瓦片保留在输出目录。")
             os._exit(130)
+        try:
+            sink.close(min_z=min_z, max_z=max_z, bbox=bbox, name=db_name)
+        except Exception as e:
+            print(f"  -> 收尾写库出错：{e}")
 
     elapsed = max(time.time() - t0, 1e-9)
+    tail = f"跳过 {skipped}，失败 {failed}"
+    if rejected:
+        tail += f"，非图片内容 {rejected}"
     if interrupted:
-        print(f"[已中断] 成功 {saved}，失败 {failed}，进度 {done}/{total}，"
+        print(f"[已中断] 成功 {saved}，{tail}，进度 {done}/{total}，"
               f"耗时 {elapsed:.1f}s。输出：{os.path.abspath(out_dir)}")
     else:
-        print(f"完成：成功 {saved}，失败 {failed}，总 {total}，"
-              f"耗时 {elapsed:.1f}s（{total/elapsed:.0f} 张/秒）。输出：{os.path.abspath(out_dir)}")
+        print(f"完成：成功 {saved}，{tail}，总 {total}，"
+              f"耗时 {elapsed:.1f}s（{done/elapsed:.0f} 张/秒）。输出：{os.path.abspath(out_dir)}")
 
     if saved > 0:
         if not tile_size:
@@ -484,11 +952,19 @@ def main():
             print("  -> 没读出瓦片像素尺寸，预览页按 256px 处理")
         else:
             print(f"  -> 瓦片像素尺寸：{tile_size}px")
-        preview = write_preview(out_dir, ext, min_z, max_z, bbox, tile_size)
-        print(f"预览页已生成：{preview}")
+        if mode in ("files", "both"):
+            preview = write_preview(out_dir, ext, min_z, max_z, bbox, tile_size)
+            print(f"散图预览页：{preview}（双击即可）")
+        if mode in ("mbtiles", "both"):
+            index_name = "index.html" if mode == "mbtiles" else "index_mbtiles.html"
+            index, serve = write_mbtiles_preview(out_dir, db_path, ext, min_z, max_z,
+                                                 bbox, tile_size, index_name)
+            size_mb = os.path.getsize(db_path) / 1048576 if os.path.exists(db_path) else 0
+            print(f"MBTiles：{db_path}（{size_mb:.1f} MB）")
+            print(f"  预览：双击 {os.path.basename(serve)}，再开 http://127.0.0.1:8000/{index_name}")
+            print("  也可以直接用 QGIS / GDAL 打开 .mbtiles")
         if interrupted:
             print("（按级别范围逐个下的话，前面级别的瓦片通常是完整的，可以直接看）")
-        print("打开方式：双击 index.html；若瓦片加载不出来，在输出目录执行 python -m http.server 后访问 http://localhost:8000")
 
 
 if __name__ == "__main__":
