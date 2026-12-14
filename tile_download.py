@@ -47,7 +47,7 @@ TIMEOUT = 20
 VALID_EXT = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 TILE_SIZE = 0     # 预览页瓦片像素尺寸；0 = 按下载到的第一张图自动识别（256/512/128 都支持）
 
-PROBE_ENABLED = True   # 下载前自动探测服务真实可用级别
+PROBE_ENABLED = os.environ.get("TILE_PROBE", "1") != "0"   # 设 TILE_PROBE=0 可关闭
 PROBE_SAMPLES = 6      # 每级采样几张瓦片用于判定占位图
 PROBE_MIN_SAMPLES = 2  # 有效样本少于这个数就判定不了，放行（宁可多下，不误杀）
 SKIP_EXISTING = True   # 散图模式下，已存在且非空的瓦片跳过（断点续传）
@@ -118,9 +118,29 @@ def build_headers():
     }
 
 
+def input_line(prompt):
+    """裸读一行，stdin 关闭时返回空串而不是抛 EOFError。"""
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        return ""
+
+
 def ask(prompt, default):
-    val = input(f"{prompt} [{default}]: ").strip()
+    try:
+        val = input(f"{prompt} [{default}]: ").strip()
+    except EOFError:                       # 脚本化调用，stdin 已经喂完
+        return default
     return val or default
+
+
+def ask_yes(prompt, default="n"):
+    """读一行 y/N；stdin 喂完时按默认值走，不抛异常。"""
+    try:
+        ans = input(f"{prompt} [{default}]: ").strip().lower()
+    except EOFError:
+        return default
+    return ans or default
 
 
 def parse_subdomains(text):
@@ -518,16 +538,45 @@ class FileSink:
     def __init__(self, out_dir, ext):
         self.out_dir, self.ext = out_dir, ext
         self.saved = self.skipped = 0
+        self._made = set()                 # 建过的目录，避免每张都 makedirs
+
+    def _path(self, z, x, y):
+        return os.path.join(self.out_dir, str(z), str(x), f"{y}{self.ext}")
+
+    def contains(self, z, x, y):
+        """存在且确实是一张图才算命中 —— 中断可能留下半截文件，不能当缓存。"""
+        fp = self._path(z, x, y)
+        try:
+            if os.path.getsize(fp) < 16:
+                return False
+            with open(fp, "rb") as f:
+                return is_image(f.read(16))
+        except OSError:
+            return False
+
+    def read(self, z, x, y):
+        try:
+            with open(self._path(z, x, y), "rb") as f:
+                return f.read()
+        except OSError:
+            return None
 
     def put(self, z, x, y, data):
-        p = os.path.join(self.out_dir, str(z), str(x))
-        fp = os.path.join(p, f"{y}{self.ext}")
-        if SKIP_EXISTING and os.path.exists(fp) and os.path.getsize(fp) > 0:
+        fp = self._path(z, x, y)
+        if SKIP_EXISTING and self.contains(z, x, y):
             self.skipped += 1
             return False
-        os.makedirs(p, exist_ok=True)
-        with open(fp, "wb") as f:
+        p = os.path.dirname(fp)
+        if p not in self._made:
+            os.makedirs(p, exist_ok=True)
+            if len(self._made) > 8192:          # 有界，别让缓存无限长
+                self._made.clear()
+            self._made.add(p)
+        # 先写临时文件再原子替换：中断不会留下半张图
+        tmp = fp + ".part"
+        with open(tmp, "wb") as f:
             f.write(data)
+        os.replace(tmp, fp)
         self.saved += 1
         return True
 
@@ -540,6 +589,34 @@ def _tile_key(z, x, y):
     return (z << 48) | (x << 24) | y
 
 
+def read_existing_meta(db_path):
+    """读已有 MBTiles 的 maxzoom / 数据源指纹 / 瓦片数。
+
+    用来两件事：避免对同一个库重复跑级别探测（探测会发几十个请求）；
+    发现输出目录被另一个数据源用过时提前警告，别把两套瓦片混进一个库。
+    """
+    if not os.path.exists(db_path):
+        return None, None, 0
+    conn = None
+    try:
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA busy_timeout=5000")
+
+        def one(key):
+            row = conn.execute("SELECT value FROM metadata WHERE name=?", (key,)).fetchone()
+            return row[0] if row else None
+
+        n = conn.execute("SELECT COUNT(*) FROM tiles").fetchone()[0]
+        mz = one("maxzoom")
+        src = one("source")
+        return (int(mz) if mz and mz.isdigit() else None), src, n
+    except Exception:
+        return None, None, 0
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 class MBTilesSink:
     """MBTiles 单文件输出（SQLite），批量事务提交，实测约 4.5 万张/秒。
 
@@ -550,11 +627,17 @@ class MBTilesSink:
     Ctrl+C 中断后重跑不会重下已经拿到的。
     """
 
-    def __init__(self, path, ext):
+    FLUSH_INTERVAL = 1.0    # 秒：没攒满也提交，低速时不会长时间不落盘
+    PUT_TIMEOUT = 1.0       # 队列满时单次等待，用来定期检查写入线程还活着没
+    JOIN_TIMEOUT = 30.0     # 收尾等写入线程的上限，绝不无限等
+
+    def __init__(self, path, ext, synchronous="NORMAL"):
         self.path, self.ext = path, ext
+        self.synchronous = synchronous
         self.saved = self.skipped = 0
         self.existing = set()
         self.err = None
+        self.writer_failed = threading.Event()   # 写入线程挂了，主线程别再往里塞
         self.q = queue.Queue(maxsize=8192)
         self._load_existing()
         self._t = threading.Thread(target=self._writer, daemon=True)
@@ -563,6 +646,7 @@ class MBTilesSink:
     def _load_existing(self):
         conn = sqlite3.connect(self.path)
         conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=10000")
         conn.execute("CREATE TABLE IF NOT EXISTS tiles ("
                      "zoom_level INTEGER, tile_column INTEGER, "
                      "tile_row INTEGER, tile_data BLOB)")
@@ -583,25 +667,45 @@ class MBTilesSink:
             print(f"  -> 库里已有 {len(self.existing):,} 张瓦片，本次自动跳过")
 
     def _writer(self):
+        conn = None
         try:
             conn = sqlite3.connect(self.path)
             conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=OFF")     # 中途断电会丢最后一批，可接受
+            # NORMAL：WAL 下只在 checkpoint 时落盘，崩溃最多丢最后一批事务，
+            # 但不会像 OFF 那样有损坏数据库的风险。
+            conn.execute(f"PRAGMA synchronous={self.synchronous}")
+            conn.execute("PRAGMA busy_timeout=10000")
             batch = []
+            deadline = time.time() + self.FLUSH_INTERVAL
             while True:
-                item = self.q.get()
+                timeout = max(0.01, deadline - time.time())
+                try:
+                    item = self.q.get(timeout=timeout)
+                except queue.Empty:
+                    if batch:                          # 到点了，先落一批
+                        self._flush(conn, batch)
+                        batch = []
+                    deadline = time.time() + self.FLUSH_INTERVAL
+                    continue
                 if item is None:                       # 收工信号
                     break
                 batch.append(item)
                 if len(batch) >= MB_BATCH:
                     self._flush(conn, batch)
                     batch = []
+                    deadline = time.time() + self.FLUSH_INTERVAL
             if batch:
                 self._flush(conn, batch)
             conn.commit()
-            conn.close()
         except Exception as e:                          # 交给主线程抛，别在子线程静默
             self.err = e
+            self.writer_failed.set()                    # 让 put 别再往死队列里塞
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def _flush(self, conn, batch):
         # MBTiles 是 TMS 行号：tile_row = 2^z - 1 - y，跟 XYZ 的 y 上下相反
@@ -609,34 +713,73 @@ class MBTilesSink:
             "INSERT OR REPLACE INTO tiles VALUES (?,?,?,?)",
             ((z, x, (1 << z) - 1 - y, data) for (z, x, y, data) in batch))
         conn.commit()
-        self.saved += len(batch)
+        self.saved += len(batch)                        # 只有提交成功才计入已落盘
+
+    def contains(self, z, x, y):
+        return _tile_key(z, x, y) in self.existing
+
+    def read(self, z, x, y):
+        """取出已存瓦片，both 模式从这边补齐散图时用。"""
+        conn = sqlite3.connect(self.path)
+        try:
+            row = conn.execute(
+                "SELECT tile_data FROM tiles WHERE zoom_level=? "
+                "AND tile_column=? AND tile_row=?",
+                (z, x, (1 << z) - 1 - y)).fetchone()
+        finally:
+            conn.close()
+        return row[0] if row else None
 
     def put(self, z, x, y, data):
         k = _tile_key(z, x, y)
         if SKIP_EXISTING and k in self.existing:
             self.skipped += 1                          # 断点续传：库里已经有这张
             return False
+        while True:
+            if self.writer_failed.is_set():
+                # 写入线程已经退出，再塞只会让主线程永久卡在队列上
+                raise RuntimeError(f"MBTiles 写入线程已失败：{self.err}")
+            try:
+                self.q.put((z, x, y, data), timeout=self.PUT_TIMEOUT)
+                break
+            except queue.Full:
+                continue                               # 定期回来检查写入线程
         self.existing.add(k)
-        self.q.put((z, x, y, data))
         return True
 
-    def close(self, min_z=0, max_z=0, bbox=None, name="tile-download"):
-        self.q.put(None)
-        self._t.join()
+    def close(self, min_z=0, max_z=0, bbox=None, name="tile-download", source=None):
+        if not self.writer_failed.is_set():
+            try:
+                self.q.put(None, timeout=5.0)
+            except queue.Full:
+                self.writer_failed.set()
+                if self.err is None:
+                    self.err = RuntimeError("写入队列长时间排不空，收尾超时")
+        self._t.join(timeout=self.JOIN_TIMEOUT)
+        if self._t.is_alive():
+            self.writer_failed.set()
+            if self.err is None:
+                self.err = RuntimeError(f"写入线程 {self.JOIN_TIMEOUT:.0f} 秒内没有退出")
         if self.err:
             raise self.err
         conn = sqlite3.connect(self.path)
-        if bbox:
-            bounds = ",".join(f"{v:.6f}" for v in bbox)
-        else:
-            bounds = "-180.000000,-85.051129,180.000000,85.051129"
-        conn.executemany("INSERT OR REPLACE INTO metadata VALUES (?,?)", [
-            ("name", name), ("format", self.ext.lstrip(".")),
-            ("minzoom", str(min_z)), ("maxzoom", str(max_z)),
-            ("bounds", bounds), ("type", "baselayer"), ("version", "1.1"),
-        ])
-        conn.commit()
-        conn.close()
+        try:
+            conn.execute("PRAGMA busy_timeout=10000")
+            if bbox:
+                bounds = ",".join(f"{v:.6f}" for v in bbox)
+            else:
+                bounds = "-180.000000,-85.051129,180.000000,85.051129"
+            meta = [("name", name), ("format", self.ext.lstrip(".")),
+                    ("minzoom", str(min_z)), ("maxzoom", str(max_z)),
+                    ("bounds", bounds), ("type", "baselayer"), ("version", "1.1")]
+            if source:
+                meta.append(("source", source))     # 数据源指纹，防不同源混进同一个库
+            conn.executemany("INSERT OR REPLACE INTO metadata VALUES (?,?)", meta)
+            conn.commit()
+            # 收尾把 WAL 合并回主库，保证拷走单个 .mbtiles 就能用
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            conn.close()
 
 
 class MultiSink:
@@ -644,6 +787,25 @@ class MultiSink:
 
     def __init__(self, sinks):
         self.sinks = sinks
+
+    def contains(self, z, x, y):
+        """两种存储都有才算命中；缺一种就得补齐。"""
+        return all(s.contains(z, x, y) for s in self.sinks)
+
+    def fill_local(self, z, x, y):
+        """从已有的那份补到缺的那份，补成了就完全不用联网。"""
+        data = None
+        for s in self.sinks:
+            if s.contains(z, x, y):
+                data = s.read(z, x, y)
+                if data:
+                    break
+        if not data:
+            return False
+        for s in self.sinks:
+            if not s.contains(z, x, y) and s.put(z, x, y, data):
+                return True
+        return False
 
     def put(self, z, x, y, data):
         ok = False
@@ -654,6 +816,46 @@ class MultiSink:
     def close(self, **kw):
         for s in self.sinks:
             s.close(**kw)
+
+
+def drain_pending(pending, sink):
+    """Ctrl+C 收尾：先把已完成的 future 结果落盘，再取消还没跑的。
+
+    以前直接 cancel + shutdown，那批「已经拿到图、但还没写」的结果就跟着
+    future 一起丢了。返回 (写入, 跳过, 非图片, 失败, 样本尺寸)。
+    """
+    wrote = kept = bad = lost = 0
+    size = 0
+    for fut in list(pending):
+        if fut.cancelled():
+            continue
+        if not fut.done():
+            fut.cancel()                     # 还没跑起来的直接作废，不再等它
+            continue
+        try:
+            z, x, y, data = fut.result()
+        except CancelledError:
+            continue
+        except Exception:
+            lost += 1
+            continue
+        if data and is_image(data):
+            try:
+                if sink.put(z, x, y, data):
+                    wrote += 1
+                    if not size:
+                        sz = image_size(data)
+                        if sz:
+                            size = sz[0]
+                else:
+                    kept += 1
+            except Exception:
+                lost += 1                    # 写入端已经坏了，如实计为失败
+        elif data:
+            bad += 1                         # 200 但不是图片
+        else:
+            lost += 1
+    return wrote, kept, bad, lost, size
 
 
 def write_preview(out_dir, ext, min_z, max_z, bbox, tile_size=256,
@@ -818,14 +1020,14 @@ def main():
 
     print("=== 底图瓦片下载 ===")
     print("（运行中按 Ctrl+C 可随时中断，已下载的瓦片会保留）")
-    url = input("底图服务地址（含 {z}/{x}/{y}，可选 {s}）: ").strip()
+    url = input_line("底图服务地址（含 {z}/{x}/{y}，可选 {s}）: ")
     if not url:
         print("地址不能为空，退出。")
         sys.exit(1)
     max_z = int(ask("最大级别", "18"))
     min_z = int(ask("最小级别", "0"))
     subdomains = parse_subdomains(
-        input('子域（可选）格式 ["1","2","3"] 或 1,2,3，回车=默认: ')
+        input_line('子域（可选）格式 ["1","2","3"] 或 1,2,3，回车=默认: ')
     )
     if "{s}" in url:
         print(f"  -> 使用的子域：{subdomains}")
@@ -835,7 +1037,7 @@ def main():
     if mode not in ("mbtiles", "files", "both"):
         print(f"  -> 不认识「{mode}」，按 {OUTPUT_MODE} 处理")
         mode = OUTPUT_MODE
-    bbox_str = input("裁剪范围 经纬度(minlon,minlat,maxlon,maxlat)，回车=全球: ").strip()
+    bbox_str = input_line("裁剪范围 经纬度(minlon,minlat,maxlon,maxlat)，回车=全球: ")
     bbox = None
     if bbox_str:
         try:
@@ -852,10 +1054,31 @@ def main():
     ext = guess_ext(url)
     tpl = parse_template(url)
 
+    os.makedirs(out_dir, exist_ok=True)
+    db_name = os.path.basename(os.path.abspath(out_dir)).lower() or "tiles"
+    db_path = os.path.join(out_dir, db_name + ".mbtiles")
+    src_id = hashlib.sha1(url.encode("utf-8")).hexdigest()[:16]
+
+    prev_max, prev_src, prev_n = (None, None, 0)
+    if mode in ("mbtiles", "both"):
+        prev_max, prev_src, prev_n = read_existing_meta(db_path)
+        if prev_src and prev_src != src_id:
+            print(f"  -> 警告：{os.path.basename(db_path)} 记录的数据源是 {prev_src}，"
+                  f"当前地址是 {src_id}")
+            print("     继续会把两个服务的瓦片混进同一个库，换个输出目录更安全")
+            if ask_yes("仍要继续？") != "y":
+                print("已取消。")
+                sys.exit(0)
+
     # 先把级别对齐到服务真实能力，再算总量。否则会照着用户填的 19 级算出几十万张
     # 根本拿不到数据的瓦片，白跑请求、白占磁盘。
     if PROBE_ENABLED and max_z > min_z:
-        if bbox is None:
+        if prev_max is not None and prev_n > 0:
+            # 这个库上次已经探过并把结果记进 metadata 了，不必再发一轮探测请求
+            print(f"  -> 沿用库里记录的级别：最高 {prev_max} 级（跳过探测）")
+            if prev_max < max_z:
+                max_z = prev_max
+        elif bbox is None:
             # 全球范围下采样点大半落在服务覆盖区之外，每一级都只能取到同一张
             # 空白图，探测必然误判成「级别不支持」，一路砍到 0 级。
             print("  -> 未填裁剪范围（全球）：跳过级别探测")
@@ -884,14 +1107,10 @@ def main():
         total += (x1 - x0 + 1) * (y1 - y0 + 1)
     print(f"预计约 {total:,} 张瓦片（{min_z}–{max_z} 级）。")
     if total > 1_000_000:
-        if input("数量很大，确认继续？(y/N): ").strip().lower() != "y":
+        if ask_yes("数量很大，确认继续？") != "y":
             print("已取消。")
             sys.exit(0)
 
-    os.makedirs(out_dir, exist_ok=True)
-
-    db_name = os.path.basename(os.path.abspath(out_dir)).lower() or "tiles"
-    db_path = os.path.join(out_dir, db_name + ".mbtiles")
     sinks = []
     if mode in ("mbtiles", "both"):
         sinks.append(MBTilesSink(db_path, ext))
@@ -901,7 +1120,7 @@ def main():
     if mode in ("mbtiles", "both"):
         print(f"  -> 瓦片写进 {os.path.basename(db_path)}（单文件，比几万个小文件快两个数量级）")
 
-    done = saved = skipped = failed = rejected = 0
+    done = saved = skipped = failed = rejected = filled = 0
     tile_size = TILE_SIZE               # 0 = 还没测出来，拿第一张成功的图当样本
     interrupted = False
     t0 = time.time()
@@ -920,18 +1139,33 @@ def main():
     window = max(concurrency * WINDOW_FACTOR, concurrency + 1)
 
     def top_up():
-        """只保持有限数量的任务在途；收到中断就不再补新任务。"""
+        """补任务到窗口大小。
+
+        本地已经有的瓦片在这里就直接判掉，不提交、不发请求 —— 这是续传
+        真正省时间的地方；以前是发完请求、拿到响应才判断要不要写。
+        """
+        nonlocal done, saved, skipped, filled
         while len(pending) < window and not _stop.is_set():
             try:
                 z, x, y = next(it)
             except StopIteration:
                 return
+            if sink.contains(z, x, y):          # 本地已有，零请求
+                skipped += 1
+                done += 1
+                continue
+            if hasattr(sink, "fill_local") and sink.fill_local(z, x, y):
+                filled += 1                     # 从另一种输出补齐，同样零请求
+                saved += 1
+                done += 1
+                continue
             pending.add(ex.submit(fetch, tpl, z, x, y, subdomains))
 
     last_report = [t0]
+    fatal = None
     try:
         top_up()
-        while pending:
+        while pending and fatal is None:
             finished, pending = wait(pending, return_when=FIRST_COMPLETED)
             for fut in finished:
                 try:
@@ -940,53 +1174,87 @@ def main():
                     continue
                 done += 1
                 if data and is_image(data):
-                    if sink.put(z, x, y, data):
+                    try:
+                        wrote = sink.put(z, x, y, data)
+                    except Exception as e:
+                        # 写入端挂掉（磁盘满 / 库锁死 / 权限），继续下就是白下
+                        fatal = e
+                        _stop.set()
+                        break
+                    if wrote:
                         saved += 1
                         if not tile_size:               # 首个成功样本，读真实像素尺寸
                             sz = image_size(data)
                             if sz:
                                 tile_size = sz[0]
                     else:
-                        skipped += 1                    # 散图断点续传：文件已在
+                        skipped += 1                    # 本地已有，跳过
                 elif data:
                     rejected += 1                       # 200 但不是图片：错误页 / JSON
                 else:
                     failed += 1
-            top_up()
+            if fatal is None:
+                top_up()
             now = time.time()
             if now - last_report[0] >= 1.0 or done == total:
                 last_report[0] = now
                 el = max(now - t0, 1e-9)
                 rate = done / el
                 eta = (total - done) / rate if rate else 0
-                print(f"进度 {done}/{total}  已存 {saved}  跳过 {skipped}  "
+                print(f"进度 {done}/{total}  写入 {saved}  跳过 {skipped}  "
                       f"失败 {failed}  {rate:.0f} 张/秒  剩余约 {eta:.0f}s")
     except KeyboardInterrupt:
         interrupted = True
         _stop.set()
         print("\n[中断] 收到 Ctrl+C，正在收工……（再按一次可强制退出）")
     finally:
-        for f in list(pending):
-            f.cancel()                                  # 未开始的任务直接作废
+        # 收尾顺序很重要：先把已经完成的 future 结果全部落盘，再取消没跑的。
+        # 以前直接 cancel + shutdown，在途已完成的那批结果就随着 future 丢掉了。
+        if interrupted:
+            wrote, kept, bad, lost, sz = drain_pending(pending, sink)
+            saved += wrote
+            skipped += kept
+            rejected += bad
+            failed += lost
+            done += wrote + kept + bad + lost
+            if sz and not tile_size:
+                tile_size = sz
+        else:
+            for f in list(pending):
+                f.cancel()
         try:
             ex.shutdown(wait=True, cancel_futures=True)
         except KeyboardInterrupt:                       # 收工途中又按了一次
-            print("\n[强制退出] 已下载的瓦片保留在输出目录。")
+            print("\n[强制退出] 已下载的瓦片保留在输出目录，")
+            print("           但仍排在写入队列里、还没提交的那部分可能丢失。")
             os._exit(130)
         try:
-            sink.close(min_z=min_z, max_z=max_z, bbox=bbox, name=db_name)
+            sink.close(min_z=min_z, max_z=max_z, bbox=bbox, name=db_name, source=src_id)
         except Exception as e:
             print(f"  -> 收尾写库出错：{e}")
+            if fatal is None:
+                fatal = e
+
+    if fatal is not None:
+        # 写入端出问题时绝不打印「完成」，否则用户以为下好了
+        print(f"\n[失败] 写入错误：{fatal}")
+        print("        已停止下载；已完成的部分留在库里，重跑同一条命令会自动续传补齐。")
+        sys.exit(1)
 
     elapsed = max(time.time() - t0, 1e-9)
     tail = f"跳过 {skipped}，失败 {failed}"
+    if filled:
+        tail += f"，本地补齐 {filled}"
     if rejected:
         tail += f"，非图片内容 {rejected}"
     if interrupted:
-        print(f"[已中断] 成功 {saved}，{tail}，进度 {done}/{total}，"
+        print(f"[已中断] 写入 {saved}，{tail}，进度 {done}/{total}，"
               f"耗时 {elapsed:.1f}s。输出：{os.path.abspath(out_dir)}")
+    elif saved == 0 and (skipped + filled) >= total:
+        print(f"无需下载：{total:,} 张瓦片本地都已存在，耗时 {elapsed:.1f}s，未发送任何瓦片请求。"
+              f"输出：{os.path.abspath(out_dir)}")
     else:
-        print(f"完成：成功 {saved}，{tail}，总 {total}，"
+        print(f"完成：写入 {saved}，{tail}，总 {total}，"
               f"耗时 {elapsed:.1f}s（{done/elapsed:.0f} 张/秒）。输出：{os.path.abspath(out_dir)}")
 
     if saved > 0:
