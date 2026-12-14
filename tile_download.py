@@ -427,13 +427,14 @@ def probe_max_zoom(tpl, subdomains, want_max, min_z, bbox, workers=8):
     for z in levels:
         pts = plan[z]
         if len(pts) < PROBE_MIN_SAMPLES:
-            notes.append(f"{z} 级范围内去重后仅 {len(pts)} 张瓦片，无法判定，按可用处理")
-            return z, notes
+            # 采样不足就判不了，绝不能顺手把上限砍到这一级
+            notes.append(f"{z} 级去重后仅 {len(pts)} 张瓦片，采样不足，判定中止")
+            return want_max, notes
         valid = [s for s in sigs[z] if s]
         if len(valid) < PROBE_MIN_SAMPLES:
-            # 网络抖成这样不能怪服务，别乱砍级别
+            # 网络抖成这样不能怪服务，也别乱砍级别
             notes.append(f"{z} 级有效样本仅 {len(valid)} 个，跳过判定")
-            return z, notes
+            return want_max, notes
         uniq = set(valid)
         if len(uniq) >= 2:
             # 同级内容有差异 = 真实瓦片，这就是真实上限
@@ -824,14 +825,25 @@ def main():
     # 先把级别对齐到服务真实能力，再算总量。否则会照着用户填的 19 级算出几十万张
     # 根本拿不到数据的瓦片，白跑请求、白占磁盘。
     if PROBE_ENABLED and max_z > min_z:
-        print(f"探测真实可用级别（从 {max_z} 级往下，并发取样）……")
-        real_max, notes = probe_max_zoom(
-            tpl, subdomains, max_z, min_z, bbox, workers=min(concurrency, 12))
-        for line in notes:
-            print(f"  -> {line}")
-        if real_max != max_z:
-            print(f"  -> 最大级别：{max_z} → {real_max}")
-            max_z = real_max
+        if bbox is None:
+            # 全球范围下采样点大半落在服务覆盖区之外，每一级都只能取到同一张
+            # 空白图，探测必然误判成「级别不支持」，一路砍到 0 级。
+            print("  -> 未填裁剪范围（全球）：跳过级别探测")
+            print("     区域服务在全球采样只能取到空白瓦片，会被误判成「级别不支持」")
+            print("     建议填裁剪范围后重跑；这次按你填的级别直接下")
+        else:
+            print(f"探测真实可用级别（从 {max_z} 级往下，并发取样）……")
+            real_max, notes = probe_max_zoom(
+                tpl, subdomains, max_z, min_z, bbox, workers=min(concurrency, 12))
+            for line in notes:
+                print(f"  -> {line}")
+            if real_max < max(min_z, 1) and real_max < max_z:
+                # 砍到 0 级这种结果一定是判定错了，别照着执行
+                print(f"  -> 探测结果 {real_max} 级明显异常，判定不可信，保持原设置 {max_z} 级")
+                print("     确认服务真有数据后，可设 PROBE_ENABLED = False 彻底跳过探测")
+            elif real_max != max_z:
+                print(f"  -> 最大级别：{max_z} → {real_max}")
+                max_z = real_max
     if max_z < min_z:
         print(f"最大级别 {max_z} 小于最小级别 {min_z}，退出。")
         sys.exit(1)
