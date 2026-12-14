@@ -1,12 +1,16 @@
-交互式下载 XYZ 瓦片底图，纯标准库、零依赖。下载前先探明服务实际支持到第几级，产物默认存成 MBTiles 单文件，下载完自带离线预览。
+**聆境瓦片下载器** —— 交互式下载 XYZ 瓦片底图，纯标准库、零依赖。下载前先探明服务实际支持到第几级，产物默认存成 MBTiles 单文件，下载完自带离线预览。
 
 这一版重点在**续传不浪费请求、写入异常不卡死、并发自己会收着来**。
 
 ## 下载
 
+程序名统一为 **聆境瓦片下载器**：包内可执行文件是 `聆境瓦片下载器.exe`（macOS/Linux 无扩展名）。
+
+程序名统一为 **聆境瓦片下载器**：包内可执行文件是 `聆境瓦片下载器.exe`（macOS/Linux 无扩展名）。
+
 | 系统 | 文件 | 怎么用 |
 |---|---|---|
-| Windows x64 | `tile-download-windows-x64.zip` | 解压后双击 `tile-download.exe` |
+| Windows x64 | `tile-download-windows-x64.zip` | 解压后双击 `聆境瓦片下载器.exe` |
 | Linux x64 | `tile-download-linux-x64.tar.gz` | 解压后执行 `bash run.sh` |
 | macOS Apple Silicon | `tile-download-macos-arm64.tar.gz` | 解压后执行 `bash run.sh` |
 | macOS Intel | `tile-download-macos-x64.tar.gz` | 解压后执行 `bash run.sh` |

@@ -1,4 +1,4 @@
-# 底图瓦片下载脚本
+# 聆境瓦片下载器
 
 交互式下载 XYZ 瓦片底图，内置防反爬，速度接近浏览器。纯标准库、零依赖，也提供免安装的独立可执行文件。
 
@@ -10,14 +10,14 @@
 
 | 系统 | 压缩包 | 怎么跑 |
 |---|---|---|
-| Windows | `tile-download-windows-x64.zip` | 双击 `tile-download.exe` |
+| Windows | `tile-download-windows-x64.zip` | 双击 `聆境瓦片下载器.exe` |
 | Linux | `tile-download-linux-x64.tar.gz` | `bash run.sh` |
 | macOS（Apple Silicon） | `tile-download-macos-arm64.tar.gz` | `bash run.sh` |
 | macOS（Intel） | `tile-download-macos-x64.tar.gz` | `bash run.sh` |
 
 不用装 Python，压缩包里已经带好了。
 
-macOS 第一次打开若提示「无法验证开发者」，`run.sh` 会自动去掉下载隔离标记；不行就手动执行 `xattr -d com.apple.quarantine tile-download`。
+macOS 第一次打开若提示「无法验证开发者」，`run.sh` 会自动去掉下载隔离标记；不行就手动执行 `xattr -d com.apple.quarantine 聆境瓦片下载器`。
 
 ## 从源码运行
 
@@ -230,7 +230,7 @@ python tile_download.py --config tasks.json
 **不想升级也可以**：用命令行循环逐个调用即可（每个任务一个不同输出目录）。
 
 ```bat
-for %u in (bc0007 bc0008 bc0009) do tile-download.exe --url "https://example.com/a?img=%u-{z}-{x}-{y}" --bbox 96.101,18.082,129.061,45.125 --output F:\tiles\%u
+for %u in (bc0007 bc0008 bc0009) do 聆境瓦片下载器.exe --url "https://example.com/a?img=%u-{z}-{x}-{y}" --bbox 96.101,18.082,129.061,45.125 --output F:\tiles\%u
 ```
 
 ## 输出结构
@@ -277,8 +277,8 @@ python -m http.server 8000
 
 | 系统 | 双击 | 或手动 |
 |---|---|---|
-| Windows | `preview.cmd` | `tile-download.exe --serve 输出目录` |
-| macOS / Linux | `preview.command` | `./tile-download --serve 输出目录` |
+| Windows | `preview.cmd` | `聆境瓦片下载器.exe --serve 输出目录` |
+| macOS / Linux | `preview.command` | `./聆境瓦片下载器 --serve 输出目录` |
 
 起来后打开 <http://127.0.0.1:8000/index.html>。8000 被占用会自动往后试到 8009。
 
@@ -386,12 +386,12 @@ Windows 单文件 exe：
 ```bash
 pip install pyinstaller
 pyinstaller --onefile --console --clean --noconfirm \
-  --name tile-download \
+  --name "聆境瓦片下载器" \
   --distpath dist --workpath build --specpath build \
   tile_download.py
 ```
 
-产物在 `dist/tile-download.exe`（约 10 MB，已内嵌 Python 运行时和 sqlite3）。
+产物在 `dist/聆境瓦片下载器.exe`（约 10 MB，已内嵌 Python 运行时和 sqlite3）。
 
 打包时排掉用不到的标准库（`tkinter`、`unittest`、`setuptools`、`multiprocessing` 等）能再省 10% 左右；Linux / macOS 额外加 `--strip` 去掉符号表。CI 里的完整参数可以直接抄。
 
@@ -411,6 +411,6 @@ pyinstaller --onefile --console --clean --noconfirm \
 - 不填裁剪范围 = 全球，高倍级瓦片数量爆炸（18 级全球约数百亿张），脚本会在预估超过 100 万张时二次确认，建议始终填写裁剪范围。
 - 并发开太高会被目标服务限流甚至封 IP，遇到大量 429 就降并发。
 - Windows 版 exe 由 PyInstaller 打包，个别杀软会误报，放行即可；不放心就用源码跑。
-- macOS 提供两个构建：**Apple Silicon 用 `macos-arm64` 包，Intel Mac 用 `macos-x64` 包**，下错了会提示架构不符。若提示「无法验证开发者」，`run.sh` 会自动去掉隔离标记，不行就手动执行 `xattr -d com.apple.quarantine tile-download`。
+- macOS 提供两个构建：**Apple Silicon 用 `macos-arm64` 包，Intel Mac 用 `macos-x64` 包**，下错了会提示架构不符。若提示「无法验证开发者」，`run.sh` 会自动去掉隔离标记，不行就手动执行 `xattr -d com.apple.quarantine 聆境瓦片下载器`。
 - Linux 版在较新的发行版上构建，老系统（如 CentOS 7）可能因 glibc 版本报错，这类情况用源码跑。
 - 请遵守目标服务的服务条款与版权要求，勿用于商业分发未授权数据。

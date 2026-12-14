@@ -4,7 +4,7 @@
 set -e
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BIN="$DIR/tile-download"
+BIN="$DIR/聆境瓦片下载器"
 PY="$DIR/tile_download.py"
 
 # 优先用同目录下的独立可执行文件
@@ -26,6 +26,6 @@ if [ -f "$PY" ]; then
   fi
 fi
 
-echo "没找到 tile-download 可执行文件，也没检测到 python3。" >&2
+echo "没找到 聆境瓦片下载器 可执行文件，也没检测到 python3。" >&2
 echo "请到 Releases 页面重新下载对应系统的压缩包。" >&2
 exit 1

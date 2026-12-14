@@ -1023,7 +1023,7 @@ class MBTilesSink:
         self.existing.add(k)
         return True
 
-    def close(self, min_z=0, max_z=0, bbox=None, name="tile-download", source=None):
+    def close(self, min_z=0, max_z=0, bbox=None, name="聆境瓦片下载器", source=None):
         if not self.writer_failed.is_set():
             try:
                 self.q.put(None, timeout=5.0)
@@ -1283,7 +1283,7 @@ def write_mbtiles_preview(out_dir, db_path, ext, min_z, max_z, bbox,
 
 def build_parser():
     p = argparse.ArgumentParser(
-        prog="tile-download",
+        prog="聆境瓦片下载器",
         description="下载 XYZ 瓦片底图。不带 --url 就进交互模式；带了就全自动。")
     p.add_argument("--url", help="底图服务地址，含 {z}/{x}/{y}，可选 {s}")
     p.add_argument("--min-zoom", type=int, help="最小级别")
@@ -1302,6 +1302,7 @@ def build_parser():
     p.add_argument("--retry-failed", action="store_true", help="只补下载上次失败的瓦片")
     p.add_argument("--no-probe", action="store_true", help="关闭级别自动探测")
     p.add_argument("--config", help="JSON 配置文件；命令行参数优先")
+    p.add_argument("--write-config", help="把示例配置模板写到该路径后退出")
     p.add_argument("--benchmark", action="store_true", help="跑一次本地基准后退出")
     return p
 
@@ -1691,6 +1692,110 @@ def _run_download(o):
     return {"saved": saved, "failed": failed, "skipped": skipped, "total": total}
 
 
+# 配置文件里允许的字段（固定格式，拼错会报出来而不是静默忽略）
+CONFIG_FIELDS = {
+    "url": (str, "底图服务地址，含 {z}/{x}/{y}，可选 {s}"),
+    "name": (str, "任务名，只用于日志"),
+    "output": (str, "输出目录"),
+    "bbox": (str, "minlon,minlat,maxlon,maxlat；不填=全球"),
+    "min_zoom": (int, "最小级别"),
+    "max_zoom": (int, "最大级别"),
+    "workers": (int, "最大并发数（自适应窗口上限）"),
+    "max_rps": (float, "每秒请求上限，0=不限"),
+    "subdomains": (str, "子域，如 1,2,3"),
+    "format": (str, "mbtiles / files / both"),
+    "no_probe": (bool, "true 关闭级别探测"),
+    "batch_size": (int, "MBTiles 每批事务行数"),
+    "queue_size": (int, "MBTiles 写入队列条数上限"),
+    "queue_mb": (int, "MBTiles 写入队列字节上限(MB)"),
+    "retry_failed": (bool, "true 只补上次失败的瓦片"),
+    "timeout": (float, "单请求超时(秒)"),
+    "retries": (int, "失败重试次数"),
+}
+CONFIG_TOP_KEYS = {"defaults", "tasks"}
+
+TEMPLATE_CFG = {
+    "defaults": {
+        "bbox": "73.5,18.0,135.1,53.6",
+        "min_zoom": 0,
+        "max_zoom": 19,
+        "workers": 16,
+        "max_rps": 10,
+        "format": "mbtiles",
+    },
+    "tasks": [
+        {"name": "任务A", "url": "https://example.com/a?img=bc0007-{z}-{x}-{y}",
+         "output": "F:/tiles/bc0007"},
+        {"name": "任务B", "url": "https://example.com/a?img=bc0008-{z}-{x}-{y}",
+         "output": "F:/tiles/bc0008"},
+    ],
+}
+
+
+def _check_fields(obj, where, errs, warns):
+    for k, v in obj.items():
+        if k not in CONFIG_FIELDS:
+            warns.append(f"{where}.{k} 不认识，已忽略（拼写检查一下？）")
+            continue
+        if v is None:
+            continue
+        typ = CONFIG_FIELDS[k][0]
+        if typ is bool:
+            if not isinstance(v, bool):
+                errs.append(f"{where}.{k} 应为 true/false，实际 {v!r}")
+        elif typ is int:
+            if isinstance(v, bool) or not isinstance(v, int):
+                try:
+                    int(v)
+                except Exception:
+                    errs.append(f"{where}.{k} 应为整数，实际 {v!r}")
+        elif typ is float:
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                try:
+                    float(v)
+                except Exception:
+                    errs.append(f"{where}.{k} 应为数字，实际 {v!r}")
+        elif not isinstance(v, str):
+            errs.append(f"{where}.{k} 应为字符串，实际 {v!r}")
+
+
+def validate_config(cfg, require_url=True):
+    """检查 JSON 配置的固定格式。返回 (warnings, errors)；有 errors 就不要跑。
+
+    两种形态：
+      1) 单任务：顶层直接放字段（url 必填，除非命令行给了 --url）
+      2) 批量：{"defaults": {...}, "tasks": [{...}, ...]}，每项 url 必填
+    """
+    warns, errs = [], []
+    if not isinstance(cfg, dict):
+        return warns, ["顶层必须是 JSON 对象"]
+    if "tasks" in cfg:
+        if not isinstance(cfg["tasks"], list) or not cfg["tasks"]:
+            errs.append("tasks 必须是非空数组")
+        for k in cfg:
+            if k not in CONFIG_TOP_KEYS:
+                warns.append(f"顶层未知字段：{k}")
+        defaults = cfg.get("defaults") or {}
+        if not isinstance(defaults, dict):
+            errs.append("defaults 必须是对象")
+            defaults = {}
+        else:
+            _check_fields(defaults, "defaults", errs, warns)
+        for i, t in enumerate(cfg.get("tasks") or []):
+            where = f"tasks[{i}]"
+            if not isinstance(t, dict):
+                errs.append(f"{where} 必须是对象")
+                continue
+            _check_fields(t, where, errs, warns)
+            if not t.get("url") and not defaults.get("url"):
+                errs.append(f"{where} 缺少 url")
+    else:
+        _check_fields(cfg, "顶层", errs, warns)
+        if require_url and not cfg.get("url"):
+            errs.append("缺少 url（或者用 {\"defaults\":…, \"tasks\":[…]} 批量格式）")
+    return warns, errs
+
+
 def _batch_options(job):
     """把批量任务的一个对象转成 _run_download 要的字典。"""
     bbox_s = str(job.get("bbox", "") or "")
@@ -1769,7 +1874,7 @@ def run_batch(cfg):
 
 def main():
     argv = sys.argv[1:]
-    # 打包后预览用：tile-download.exe --serve <输出目录> [--port 8000]
+    # 打包后预览用：聆境瓦片下载器.exe --serve <输出目录> [--port 8000]
     if "--serve" in argv:
         i = argv.index("--serve")
         target = argv[i + 1] if len(argv) > i + 1 else "."
@@ -1781,10 +1886,34 @@ def main():
         return
 
     args = build_parser().parse_args(argv)
+
+    if args.write_config:
+        with open(args.write_config, "w", encoding="utf-8") as f:
+            json.dump(TEMPLATE_CFG, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        print(f"已写入示例配置：{args.write_config}")
+        print("改完 url / output / bbox 后这样跑：tile-download --config " + args.write_config)
+        return
+
     cfg = {}
     if args.config:
-        with open(args.config, encoding="utf-8") as f:
-            cfg = json.load(f)
+        try:
+            with open(args.config, encoding="utf-8") as f:
+                cfg = json.load(f)
+        except FileNotFoundError:
+            print(f"找不到配置文件：{args.config}")
+            sys.exit(1)
+        except json.JSONDecodeError as e:
+            print(f"配置文件不是合法 JSON：{e}")
+            sys.exit(1)
+        warns, errs = validate_config(cfg, require_url=not bool(args.url))
+        for w in warns:
+            print(f"  ! {w}")
+        if errs:
+            for e in errs:
+                print(f"  x {e}")
+            print("配置有误，已退出。")
+            sys.exit(1)
 
     global MAX_RETRIES, TIMEOUT
     if args.retries is not None:
@@ -1801,14 +1930,14 @@ def main():
         run_batch(cfg)
         return
 
-    interactive = args.url is None
+    interactive = args.url is None and not cfg.get("url")
 
     def pick(cli_val, key, default):
         if cli_val is not None:
             return cli_val
         return cfg.get(key, default)
 
-    print("=== 底图瓦片下载 ===")
+    print("=== 聆境瓦片下载器 ===")
     print("（运行中按 Ctrl+C 可随时中断，已下载的瓦片会保留）")
 
     if interactive:
@@ -1825,7 +1954,7 @@ def main():
         bbox_str = input_line("裁剪范围 经纬度(minlon,minlat,maxlon,maxlat)，回车=全球: ")
         probe = PROBE_ENABLED and not args.no_probe
     else:
-        url = args.url
+        url = args.url or cfg.get("url")
         max_z = int(pick(args.max_zoom, "max_zoom", 18))
         min_z = int(pick(args.min_zoom, "min_zoom", 0))
         subs_text = str(pick(args.subdomains, "subdomains", ""))

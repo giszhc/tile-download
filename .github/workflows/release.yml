@@ -54,7 +54,7 @@ jobs:
           # 用不到的标准库模块全部排掉：tkinter（Tcl/Tk，最大头）、测试与打包工具、
           # multiprocessing、asyncio（本项目用的是 threading + concurrent.futures）
           pyinstaller --onefile --console --clean --noconfirm \
-            --name tile-download \
+            --name "聆境瓦片下载器" \
             --distpath dist --workpath build --specpath build \
             --exclude-module tkinter \
             --exclude-module unittest \
@@ -74,7 +74,7 @@ jobs:
         shell: bash
         run: |
           # 出问题时能一眼看出是哪个库撑大的
-          du -ah build/tile-download 2>/dev/null | sort -rh | head -15 || true
+          du -ah build/聆境瓦片下载器 2>/dev/null | sort -rh | head -15 || true
 
       - name: 组装发布目录
         shell: bash
@@ -82,14 +82,14 @@ jobs:
           mkdir -p release
           cp README.md release/
           if [ "${{ runner.os }}" = "Windows" ]; then
-            cp dist/tile-download.exe release/
+            cp "dist/聆境瓦片下载器.exe" release/
             cp run.bat release/
             cp tile_download.py release/
           else
-            cp dist/tile-download release/
+            cp "dist/聆境瓦片下载器" release/
             cp run.sh release/
             cp tile_download.py release/
-            chmod +x release/tile-download release/run.sh
+            chmod +x "release/聆境瓦片下载器" release/run.sh
           fi
           ls -lh release
 

@@ -211,6 +211,67 @@ class TestCLI(unittest.TestCase):
         self.assertIn("张/秒", out)
 
 
+class TestConfigFormat(unittest.TestCase):
+    """JSON 配置的固定格式：模板生成、未知字段警告、类型错误/缺 url 报错。"""
+
+    def setUp(self):
+        self.srv = Server()
+        self.tmp = tempfile.mkdtemp(prefix="td-cfg-")
+
+    def tearDown(self):
+        self.srv.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write(self, obj, name="c.json"):
+        p = os.path.join(self.tmp, name)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(obj, f)
+        return p
+
+    def test_write_config_template(self):
+        p = os.path.join(self.tmp, "t.json")
+        rc, out = run_cli(["--write-config", p])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("示例配置", out)
+        with open(p, encoding="utf-8") as f:
+            cfg = json.load(f)
+        self.assertIn("defaults", cfg)
+        self.assertIn("tasks", cfg)
+        # 模板本身要通过校验
+        warns, errs = T.validate_config(cfg)
+        self.assertEqual(errs, [])
+
+    def test_type_error_exits_nonzero(self):
+        cfg = self._write({"defaults": {"workers": "abc"},
+                           "tasks": [{"url": self.srv.url, "output": self.tmp}]})
+        rc, out = run_cli(["--config", cfg])
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("应为整数", out)
+
+    def test_missing_url(self):
+        cfg = self._write({"tasks": [{"output": self.tmp}]})
+        rc, out = run_cli(["--config", cfg])
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("缺少 url", out)
+
+    def test_unknown_field_warns_and_still_runs(self):
+        cfg = self._write({"url": self.srv.url, "output": self.tmp,
+                           "bbox": "0,0,0.02,0.02", "max_zoom": 1, "no_probe": True,
+                           "workerz": 8})
+        rc, out = run_cli(["--config", cfg])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("workerz 不认识", out)
+        self.assertIn("完成", out)
+
+    def test_bad_json_reports_cleanly(self):
+        p = os.path.join(self.tmp, "bad.json")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("{not json")
+        rc, out = run_cli(["--config", p])
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("不是合法 JSON", out)
+
+
 class TestBatch(unittest.TestCase):
     """配置文件 tasks 数组：一个进程顺序跑多个任务，各自输出目录。"""
 
