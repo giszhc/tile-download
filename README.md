@@ -259,7 +259,9 @@ pyinstaller --onefile --console --clean --noconfirm \
   tile_download.py
 ```
 
-产物在 `dist/tile-download.exe`（约 11 MB，已内嵌 Python 运行时和 sqlite3）。
+产物在 `dist/tile-download.exe`（约 10 MB，已内嵌 Python 运行时和 sqlite3）。
+
+打包时排掉用不到的标准库（`tkinter`、`unittest`、`setuptools`、`multiprocessing` 等）能再省 10% 左右；Linux / macOS 额外加 `--strip` 去掉符号表。CI 里的完整参数可以直接抄。
 
 四个平台的正式发布包由 GitHub Actions 构建：给仓库推一个 `v*` 标签，或在 Actions 页面手动触发 `Release` 工作流并填版本号，会自动编译并发布到 Releases。
 

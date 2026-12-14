@@ -48,10 +48,33 @@ jobs:
       - name: 打包单文件可执行程序
         shell: bash
         run: |
+          # --strip 只对 ELF / Mach-O 有效，Windows 上 PyInstaller 会告警，所以按平台加
+          STRIP=""
+          if [ "${{ runner.os }}" != "Windows" ]; then STRIP="--strip"; fi
+          # 用不到的标准库模块全部排掉：tkinter（Tcl/Tk，最大头）、测试与打包工具、
+          # multiprocessing、asyncio（本项目用的是 threading + concurrent.futures）
           pyinstaller --onefile --console --clean --noconfirm \
             --name tile-download \
             --distpath dist --workpath build --specpath build \
+            --exclude-module tkinter \
+            --exclude-module unittest \
+            --exclude-module pydoc \
+            --exclude-module doctest \
+            --exclude-module distutils \
+            --exclude-module setuptools \
+            --exclude-module pip \
+            --exclude-module multiprocessing \
+            --exclude-module xmlrpc \
+            --exclude-module asyncio \
+            $STRIP \
             tile_download.py
+          ls -lh dist/
+
+      - name: 体积明细
+        shell: bash
+        run: |
+          # 出问题时能一眼看出是哪个库撑大的
+          du -ah build/tile-download 2>/dev/null | sort -rh | head -15 || true
 
       - name: 组装发布目录
         shell: bash
