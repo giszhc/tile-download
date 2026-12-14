@@ -22,6 +22,7 @@ import itertools
 import hashlib
 import queue
 import sqlite3
+import traceback
 import http.client
 import http.server
 import urllib.request
@@ -967,9 +968,48 @@ def main():
             print("（按级别范围逐个下的话，前面级别的瓦片通常是完整的，可以直接看）")
 
 
+def _hold_console():
+    """双击 exe 时，跑完窗口会立刻关掉，看起来就像闪退。
+
+    只在「打包后的可执行文件 + 真实控制台」时停一下；
+    管道、重定向、脚本调用都不会卡住。
+    """
+    if not getattr(sys, "frozen", False):
+        return
+    try:
+        if not (sys.stdin and sys.stdin.isatty()):
+            return
+    except Exception:
+        return
+    try:
+        input("\n按回车键退出…")
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
 if __name__ == "__main__":
+    code = 0
     try:
         main()
     except KeyboardInterrupt:                           # 输入阶段或收尾阶段被中断
         print("\n已取消。")
-        sys.exit(130)
+        code = 130
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+    except Exception:
+        tb = traceback.format_exc()
+        print(tb)
+        # 窗口一关就看不到报错了，落一份文件，方便回头查
+        try:
+            base = (os.path.dirname(os.path.abspath(sys.executable))
+                    if getattr(sys, "frozen", False)
+                    else os.path.dirname(os.path.abspath(__file__)))
+            log = os.path.join(base, "crash.log")
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(time.strftime("[%Y-%m-%d %H:%M:%S]\n") + tb + "\n")
+            print(f"（错误详情已写入 {log}）")
+        except Exception:
+            pass
+        code = 1
+    _hold_console()
+    sys.exit(code)
