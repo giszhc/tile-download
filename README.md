@@ -35,14 +35,26 @@ Windows 也可以直接双击 `run.bat`，macOS / Linux 执行 `bash run.sh`（�
 uv run tile_download.py
 ```
 
-## 中断
+## 中断与续传
 
 运行中随时按 `Ctrl+C`：
 
-- 立刻停止发起新请求，在途的请求收尾后退出，不会卡住
-- 已下载的瓦片全部保留
-- 已下载的部分照常生成预览页，可以马上检查下到哪了
-- 收尾途中再按一次 `Ctrl+C` 强制退出，已下载的瓦片同样保留
+- 立刻停止发起新请求
+- **已经拿到、但还没写完的那批会先落盘**，然后才退出
+- 收尾途中再按一次 `Ctrl+C` 强制退出，但会提示「排队中未提交的部分可能丢失」
+- 重跑同一条命令会从断点继续：**本地已有的瓦片一个请求都不发**
+
+三种输出都支持续传：
+
+| 模式 | 判断依据 |
+|---|---|
+| `mbtiles` | 库里的瓦片索引，启动时读进内存 |
+| `files` | 文件存在且文件头是真图片（半截文件不算） |
+| `both` | 两边都有才跳过；缺一边时从另一边本地补齐，不发网络请求 |
+
+实测（1365 张，本地服务）：完整续传 9.14 s / 1365 请求 → **0.30 s / 0 请求**。详见 [BENCHMARK.md](BENCHMARK.md)。
+
+> 同一个输出目录只放一个数据源。库里会记录数据源指纹，换个地址用同一目录时会提示，避免两套瓦片混进一个库。
 
 ## 交互输入
 
@@ -78,6 +90,17 @@ uv run tile_download.py
 PROBE_ENABLED = False   # 关掉自动探测，完全按填的级别下
 ```
 
+也可以设环境变量 `TILE_PROBE=0`（CI、脚本里用这个更方便）。已有库记过级别时，重跑会直接沿用，不再探测。
+
+## 测试
+
+```bash
+python -m unittest tests.test_p0 -v      # P0 验收：续传零请求、写入异常不死锁、中断不丢数据
+python benchmarks/bench_resume.py        # 续传性能对比（打本地服务，不碰公共地图）
+```
+
+测试用本地 `ThreadingHTTPServer` 造可控服务（可配 404 / 429 / 无效内容 / 延迟），不对外发压测请求。
+
 ## 输出格式
 
 三种模式，运行时第 7 个提示选：
@@ -100,6 +123,78 @@ MBTiles 是 GIS 通用格式，QGIS、GDAL、Mapbox 工具链都直接认。行�
 | `{x}` | 列号 |
 | `{y}` | 行号 |
 | `{s}` | 子域，每个线程固定取列表里的一个（轮询分配） |
+
+## 命令行模式（非交互）
+
+带 `--url` 就是全自动，不带就走交互模式。
+
+```bash
+python tile_download.py --url "https://tile.openstreetmap.org/{z}/{x}/{y}.png" \
+  --min-zoom 5 --max-zoom 12 --bbox 120.9,23.4,121.1,23.6 \
+  --workers 32 --output ./osm --format mbtiles --no-probe
+```
+
+| 参数 | 说明 |
+|---|---|
+| `--url` | 底图服务地址（给了就非交互） |
+| `--min-zoom` / `--max-zoom` | 级别范围 |
+| `--bbox` | `minlon,minlat,maxlon,maxlat` |
+| `--workers` | 最大并发数（也是自适应窗口的上限） |
+| `--max-rps` | 全局每秒请求上限，0 不限（重试请求也算） |
+| `--output` / `--format` | 输出目录、`mbtiles`/`files`/`both` |
+| `--batch-size` / `--queue-size` / `--queue-mb` | MBTiles 写入参数 |
+| `--timeout` / `--retries` | 单请求超时、重试次数 |
+| `--retry-failed` | 只补下载上次失败的瓦片 |
+| `--no-probe` | 关闭级别探测 |
+| `--config task.json` | JSON 配置，命令行参数优先 |
+| `--benchmark` | 本地跑一遍基准后退出 |
+
+配置文件长这样：
+
+```json
+{
+  "url": "https://example.com/{z}/{x}/{y}.png",
+  "min_zoom": 5,
+  "max_zoom": 12,
+  "bbox": "120.9,23.4,121.1,23.6",
+  "workers": 32,
+  "max_rps": 20,
+  "format": "mbtiles",
+  "output": "./tiles"
+}
+```
+
+## 自适应并发与限速
+
+并发不是越高越好。脚本在 `--workers` 之内自己调：
+
+- 稳定时慢慢加（加性增长，+1）
+- 遇到 429 直接减半，并触发**全局冷却**（所有线程一起等，不是各自重试打成风暴）
+- 429 优先遵守 `Retry-After`
+- 5xx 小幅收缩
+- 想硬控就加 `--max-rps`，令牌桶限制全部请求，重试也走它
+
+进度行会显示当前生效的并发：
+
+```
+进度 3864/185225  写 3864  跳 0  败 0  26 张/秒 0.05 MB/s  并发 12/32  成功率 99%  429:2 重试 5  p95 480ms  队列 120  剩余约 7000s
+```
+
+## 失败瓦片补下载
+
+3xx 重定向、5xx、429、超时、网络错误、空响应 这些会记进 `输出目录/failed_tiles.jsonl`：
+
+```json
+{"z": 12, "x": 3424, "y": 1771, "source": "a1b2c3d4", "kind": "503", "detail": "server error 503", "attempts": 4, "time": "..."}
+```
+
+补下载：
+
+```bash
+python tile_download.py --url "..." --output ./tiles --retry-failed
+```
+
+只处理可重试的失败项，成功后从记录里删除，下次不会重复补。404 不算失败（服务本来就没有这张），直接跳过。
 
 ## 输出结构
 

@@ -23,3 +23,6 @@ index.html
 .idea/
 .DS_Store
 Thumbs.db
+benchmarks/_legacy_tile_download.py
+__pycache__/
+*.pyc
