@@ -80,7 +80,8 @@ jobs:
         shell: bash
         run: |
           mkdir -p release
-          cp README.md release/
+          # 包里只放简短使用说明，完整 README 留在仓库给开发看
+          cp PACKAGE_README.md release/README.md
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp "dist/聆境瓦片下载器.exe" release/
             cp run.bat release/
