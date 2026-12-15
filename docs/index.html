@@ -151,18 +151,25 @@ section.pad{padding:60px 0 10px}
 .faq details p{padding:0 0 16px;font-size:14px;color:var(--text-2)}
 .faq code{font-family:var(--mono);font-size:12px;background:rgba(22,32,46,.06);padding:1px 5px;border-radius:5px}
 
-/* 页脚 */
-footer{margin-top:64px;border-top:1px solid var(--line-soft);background:rgba(248,250,253,.6)}
-.foot{display:flex;flex-wrap:wrap;gap:20px 40px;justify-content:space-between;padding:34px 0 26px}
-.foot-brand{display:flex;gap:12px;align-items:flex-start}
-.foot-brand svg{width:34px;height:34px;flex:none}
-.foot-brand b{display:block;font-size:15px}
-.foot-brand span{font-size:12px;color:var(--text-3);letter-spacing:.06em}
-.foot-links{display:flex;gap:34px;flex-wrap:wrap}
-.foot-links h4{font-size:12px;color:var(--text-3);font-weight:700;letter-spacing:.08em;margin-bottom:8px}
-.foot-links a{display:block;font-size:13.5px;color:var(--text-2);padding:3px 0}
-.foot-links a:hover{color:var(--brand)}
-.copy{display:flex;flex-wrap:wrap;gap:8px 20px;justify-content:space-between;padding:14px 0 28px;border-top:1px solid var(--line-soft);font-size:12px;color:var(--text-3)}
+/* 页脚 —— 移植自聆境 PDF 官网的 foot 模块（深底三栏 + 公众号二维码 + 版权行） */
+.foot{margin-top:40px;padding:54px 0 30px;background:#0e1b33;color:#cdd9ef}
+.foot-grid{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,.85fr) minmax(0,.95fr);gap:36px;align-items:start}
+.foot-brand{display:flex;align-items:center;gap:10px;color:#fff;font-size:18px;font-weight:700}
+.foot-brand .mark{width:42px;height:42px;border-radius:10px;overflow:hidden;display:grid;place-items:center;background:linear-gradient(135deg,#2b78ee,var(--brand));flex:none}
+.foot-brand .mark svg{width:100%;height:100%}
+.foot-brand .name-en{display:block;color:#9fb2d6;font-size:11px;font-weight:500;letter-spacing:.5px;margin-top:2px}
+.foot-desc{margin-top:14px;color:#9fb2d6;font-size:14px;line-height:1.8;max-width:380px}
+.foot h5{margin:0 0 14px;color:#fff;font-size:15px;font-weight:700}
+.foot-nav li{margin-bottom:9px;font-size:14px}
+.foot-nav a{color:#9fb2d6;transition:color .2s}
+.foot-nav a:hover{color:#fff}
+.foot-social .qr{background:#fff;border-radius:14px;padding:14px;width:188px}
+.foot-social .qr img{width:100%;border-radius:8px;image-rendering:pixelated}
+.foot-social .cap{color:#0e1b33;font-size:12px;text-align:center;margin-top:8px;font-weight:600}
+.foot-bottom{border-top:1px solid rgba(255,255,255,.1);margin-top:40px;padding-top:20px;font-size:13px;color:#7e90b3;text-align:center;line-height:1.9}
+.foot-bottom a{color:#9fb2d6}
+.foot-bottom a:hover{color:#fff}
+@media(max-width:760px){.foot-grid{grid-template-columns:1fr;gap:30px}}
 </style>
 </head>
 <body id="top">
@@ -433,38 +440,34 @@ footer{margin-top:64px;border-top:1px solid var(--line-soft);background:rgba(248
 
 </main>
 
-<footer>
+<footer class="foot">
   <div class="wrap">
-    <div class="foot">
-      <div class="foot-brand">
-        <svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#1265e0"/><path d="M14 46V20h8l10 14 10-14h8v26h-7V31l-9 13h-4l-9-13v15z" fill="#fff"/></svg>
-        <div>
-          <b>聆境瓦片下载器</b>
-          <span>LINGJING TILE DOWNLOADER</span>
-          <p style="font-size:12.5px;color:var(--text-3);margin-top:6px;max-width:26em">把底图整块搬回本地，断网也能看。</p>
-        </div>
+    <div class="foot-grid">
+      <div>
+        <a class="foot-brand" href="#top">
+          <span class="mark"><svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#1265e0"/><path d="M14 46V20h8l10 14 10-14h8v26h-7V31l-9 13h-4l-9-13v15z" fill="#fff"/></svg></span>
+          <span><span>聆境瓦片下载器</span><span class="name-en">LINGJING TILE DOWNLOADER</span></span>
+        </a>
+        <p class="foot-desc">给一个 XYZ 底图地址，先探明服务真实支持的级别，再整块下载成 MBTiles 单文件或散图。几十万张也不卡在零碎文件上，中断重跑不重发请求。</p>
       </div>
-      <div class="foot-links">
-        <div>
-          <h4>导航</h4>
-          <a href="#features">能力</a>
-          <a href="#mbtiles">MBTiles</a>
-          <a href="#download">下载</a>
-          <a href="#faq">常见问题</a>
-        </div>
-        <div>
-          <h4>链接</h4>
-          <a href="https://github.com/giszhc/tile-download" target="_blank" rel="noopener">GitHub 仓库</a>
-          <a href="https://github.com/giszhc/tile-download/releases" target="_blank" rel="noopener">全部版本</a>
-          <a href="https://giszhc.github.io/lingjing-pdf/" target="_blank" rel="noopener">聆境 PDF</a>
-          <a href="mailto:yjnova@126.com">反馈邮箱</a>
+      <div>
+        <h5>导航</h5>
+        <ul class="foot-nav">
+          <li><a href="#features">能力</a></li>
+          <li><a href="#mbtiles">MBTiles</a></li>
+          <li><a href="#download">下载</a></li>
+          <li><a href="https://github.com/giszhc/tile-download/releases">版本记录</a></li>
+        </ul>
+      </div>
+      <div class="foot-social">
+        <h5>关注宇境公众号</h5>
+        <div class="qr">
+          <img src="assets/yujingWechat.png" alt="宇境微信公众号二维码" loading="lazy">
+          <div class="cap">扫码关注 · 获取更新</div>
         </div>
       </div>
     </div>
-    <div class="copy">
-      <span>© 2026 宇境 · 聆境瓦片下载器 · 当前版本 v1.4.1</span>
-      <span>免费 · 无广告 · 文件不出机器</span>
-    </div>
+    <div class="foot-bottom">© 2026 宇境 · 聆境瓦片下载器 · 当前版本 <span class="mono">v1.4.1</span>　|　免费 · 无广告<br>问题反馈：<a href="mailto:yjnova@126.com">yjnova@126.com</a>　|　本地处理，文件不出机器</div>
   </div>
 </footer>
 
