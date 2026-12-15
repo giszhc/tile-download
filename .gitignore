@@ -13,10 +13,11 @@ build/
 release/
 *.spec
 
-# 下载产物
+# 下载产物（预览页生成在输出目录，别让根目录的也漏进来）
 tiles/
 output/
-index.html
+/index.html
+!docs/index.html
 
 # 编辑器 / 系统
 .vscode/

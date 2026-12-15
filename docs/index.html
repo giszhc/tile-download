@@ -1,0 +1,472 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="聆境瓦片下载器：给一个 XYZ 底图地址，自动探明服务真实支持的级别，整块下载成 MBTiles 或散图，断点续传不重发请求。纯标准库零依赖，Windows / macOS / Linux 免安装可执行文件。">
+<meta name="theme-color" content="#eef3fa">
+<title>聆境瓦片下载器 · 把底图整块搬回本地</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%231265e0'/%3E%3Cpath d='M14 46V20h8l10 14 10-14h8v26h-7V31l-9 13h-4l-9-13v15z' fill='%23fff'/%3E%3C/svg%3E">
+<style>
+:root{
+  --bg-top:#f8fafd; --bg-mid:#eef3fa; --bg-low:#f4f7fc;
+  --text:#16202e; --text-2:#4a5a70; --text-3:#8593a6;
+  --brand:#1265e0; --brand-deep:#0d4fb4; --brand-soft:rgba(18,101,224,.09); --brand-line:rgba(18,101,224,.22);
+  --glass:rgba(255,255,255,.72); --line:rgba(22,32,46,.09); --line-soft:rgba(22,32,46,.06);
+  --shadow:0 14px 40px -22px rgba(20,40,80,.30),0 2px 6px rgba(20,40,80,.05);
+  --shadow-lg:0 40px 90px -46px rgba(20,40,90,.45),0 4px 14px rgba(20,40,90,.07);
+  --radius:18px;
+  --font:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI Variable Text","PingFang SC","HarmonyOS Sans SC","Microsoft YaHei",system-ui,sans-serif;
+  --mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+  --ease:cubic-bezier(.22,.61,.24,1);
+  color-scheme:light;
+}
+*,*::before,*::after{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%;scroll-behavior:smooth;scroll-padding-top:96px}
+body{margin:0;color:var(--text);font-family:var(--font);font-size:16px;line-height:1.65;background:var(--bg-mid);-webkit-font-smoothing:antialiased}
+body::before{content:'';position:fixed;inset:0;z-index:-1;pointer-events:none;
+  background:radial-gradient(40% 32% at 82% 2%,rgba(64,120,240,.13),transparent 64%),
+             radial-gradient(34% 30% at 6% 14%,rgba(120,160,255,.10),transparent 68%),
+             linear-gradient(172deg,var(--bg-top) 0%,var(--bg-mid) 46%,var(--bg-low) 100%)}
+a{color:inherit;text-decoration:none}
+h1,h2,h3,h4,p,ul,figure{margin:0}
+ul{padding:0;list-style:none}
+img{display:block;max-width:100%}
+.wrap{width:min(calc(100% - 40px),1200px);margin-inline:auto}
+.mono{font-family:var(--mono);font-size:.82em;letter-spacing:.01em;font-variant-numeric:tabular-nums}
+:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+.eyebrow{font-size:12px;font-weight:700;letter-spacing:.14em;color:var(--brand);text-transform:uppercase}
+h2{font-size:clamp(26px,4vw,40px);line-height:1.25;letter-spacing:-.01em;font-weight:800}
+
+/* 顶栏 */
+.nav{position:sticky;top:0;z-index:20;background:rgba(248,250,253,.82);backdrop-filter:saturate(160%) blur(14px);-webkit-backdrop-filter:saturate(160%) blur(14px);border-bottom:1px solid var(--line-soft)}
+.nav-in{display:flex;align-items:center;gap:18px;height:64px}
+.brand{display:flex;align-items:center;gap:9px;font-weight:800;letter-spacing:-.01em}
+.brand svg{width:26px;height:26px;flex:none}
+.nav-links{margin-left:auto;display:flex;align-items:center;gap:4px}
+.nav-links a{padding:7px 12px;border-radius:999px;font-size:14px;color:var(--text-2);transition:background .2s var(--ease),color .2s var(--ease)}
+.nav-links a:hover{background:var(--brand-soft);color:var(--brand-deep)}
+.nav-cta{margin-left:6px;padding:8px 16px!important;border-radius:999px!important;background:var(--brand);color:#fff!important;font-weight:600}
+.nav-cta:hover{background:var(--brand-deep)!important;color:#fff!important}
+@media(max-width:760px){.nav-links a:not(.nav-cta){display:none}}
+
+/* Hero */
+.hero{display:grid;grid-template-columns:1.02fr .98fr;gap:44px;align-items:center;padding:64px 0 40px}
+@media(max-width:900px){.hero{grid-template-columns:1fr;padding:40px 0 24px}}
+.hero h1{font-size:clamp(32px,5.2vw,56px);line-height:1.08;letter-spacing:-.02em;font-weight:850;margin:14px 0 16px}
+.hero h1 em{font-style:italic;color:var(--brand);font-weight:800}
+.lead{font-size:17px;color:var(--text-2);max-width:34em}
+.keywords{display:flex;flex-wrap:wrap;gap:8px 18px;margin:20px 0 26px;font-size:13.5px;color:var(--text-3)}
+.keywords li::before{content:'·';margin-right:8px;color:var(--brand)}
+.cta-row{display:flex;flex-wrap:wrap;gap:12px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;border-radius:12px;padding:13px 22px;font-weight:700;font-size:15px;transition:transform .18s var(--ease),box-shadow .2s var(--ease),background .2s var(--ease)}
+.btn:hover{transform:translateY(-1px)}
+.btn-primary{background:var(--brand);color:#fff;box-shadow:0 10px 24px -12px rgba(18,101,224,.7)}
+.btn-primary:hover{background:var(--brand-deep)}
+.btn-ghost{background:var(--glass);border:1px solid var(--line);color:var(--text)}
+.btn-ghost:hover{border-color:var(--brand-line);color:var(--brand-deep)}
+.trust{display:flex;flex-wrap:wrap;gap:14px 26px;margin-top:24px;font-size:13px;color:var(--text-3)}
+.trust b{display:block;font-size:14px;color:var(--text)}
+
+/* 终端示意 */
+.term{background:var(--glass);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow-lg);overflow:hidden;backdrop-filter:blur(10px)}
+.term-bar{display:flex;align-items:center;gap:6px;padding:10px 14px;border-bottom:1px solid var(--line-soft);background:rgba(255,255,255,.55)}
+.term-bar i{width:10px;height:10px;border-radius:50%;background:#d5dce6}
+.term-bar i:first-child{background:#f2a1a1}.term-bar i:nth-child(2){background:#f2d38a}.term-bar i:nth-child(3){background:#9fd9a6}
+.term-bar span{margin-left:8px;font-size:12px;color:var(--text-3)}
+.term pre{margin:0;padding:16px 18px;font-family:var(--mono);font-size:12.2px;line-height:1.7;color:#243244;overflow-x:auto;white-space:pre}
+.term .dim{color:var(--text-3)}
+.term .ok{color:#0f7b37}
+.term .hl{color:var(--brand)}
+.term .warn{color:#8a5a00}
+
+/* 数据条 */
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;padding:26px 0 10px}
+@media(max-width:760px){.stats{grid-template-columns:repeat(2,1fr)}}
+.stat{background:var(--glass);border:1px solid var(--line);border-radius:16px;padding:18px 20px;box-shadow:var(--shadow)}
+.stat b{display:block;font-size:clamp(22px,3vw,30px);letter-spacing:-.02em;font-weight:850;color:var(--brand-deep);font-variant-numeric:tabular-nums}
+.stat span{display:block;font-size:13px;color:var(--text-2);margin-top:2px}
+
+/* 通用区块 */
+section.pad{padding:60px 0 10px}
+.sec-head{margin-bottom:26px}
+.sec-head p{color:var(--text-2);margin-top:10px;max-width:44em}
+.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+@media(max-width:900px){.cards{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:620px){.cards{grid-template-columns:1fr}}
+.card{background:var(--glass);border:1px solid var(--line);border-radius:var(--radius);padding:22px 22px 20px;box-shadow:var(--shadow);transition:transform .2s var(--ease),border-color .2s var(--ease)}
+.card:hover{transform:translateY(-3px);border-color:var(--brand-line)}
+.card .ico{width:38px;height:38px;border-radius:10px;background:var(--brand-soft);color:var(--brand);display:grid;place-items:center;font-weight:800;font-size:14px;margin-bottom:14px;font-family:var(--mono)}
+.card h3{font-size:17px;font-weight:750;letter-spacing:-.01em;margin-bottom:6px}
+.card p{font-size:14px;color:var(--text-2)}
+.card .spec{margin-top:12px;font-family:var(--mono);font-size:11.5px;color:var(--text-3);border-top:1px dashed var(--line-soft);padding-top:10px}
+
+/* MBTiles 对比 */
+.split{display:grid;grid-template-columns:1fr 1fr;gap:28px;align-items:center}
+@media(max-width:900px){.split{grid-template-columns:1fr}}
+.check-list li{display:flex;gap:10px;padding:7px 0;font-size:14.5px;color:var(--text-2)}
+.check-list li::before{content:'✓';color:var(--brand);font-weight:800;flex:none}
+.bars{background:var(--glass);border:1px solid var(--line);border-radius:var(--radius);padding:24px;box-shadow:var(--shadow)}
+.bar-row{margin-bottom:18px}
+.bar-row:last-child{margin-bottom:0}
+.bar-label{display:flex;justify-content:space-between;font-size:13px;margin-bottom:6px;color:var(--text-2)}
+.bar-label b{color:var(--text);font-family:var(--mono);font-weight:700}
+.bar-track{height:12px;border-radius:999px;background:rgba(22,32,46,.07);overflow:hidden}
+.bar-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,#4c8ef5,var(--brand))}
+.bar-fill.old{background:#b9c4d4;width:2%}
+.bar-note{font-size:12px;color:var(--text-3);margin-top:10px}
+
+/* 下载 */
+.dl-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:16px}
+@media(max-width:1000px){.dl-grid{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:620px){.dl-grid{grid-template-columns:1fr}}
+.dl-card{display:flex;flex-direction:column;background:var(--glass);border:1px solid var(--line);border-radius:var(--radius);padding:20px;box-shadow:var(--shadow);transition:transform .2s var(--ease),border-color .2s var(--ease),box-shadow .2s var(--ease)}
+.dl-card:hover{transform:translateY(-3px);border-color:var(--brand-line);box-shadow:var(--shadow-lg)}
+.dl-card h3{font-size:17px;font-weight:750}
+.dl-card .sub{font-size:12.5px;color:var(--text-3);margin:2px 0 16px}
+.dl-meta{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;font-size:12.5px;margin-bottom:18px}
+.dl-meta dt{color:var(--text-3)}
+.dl-meta dd{margin:0;color:var(--text-2);font-family:var(--mono);font-size:11.5px;text-align:right;font-variant-numeric:tabular-nums}
+.dl-card .btn{margin-top:auto;width:100%;padding:11px 12px;font-size:14px}
+.dl-foot{display:flex;flex-wrap:wrap;gap:14px 24px;justify-content:space-between;align-items:center;margin-top:18px;font-size:13px;color:var(--text-3)}
+.dl-foot a{color:var(--brand-deep);font-weight:600}
+.dl-foot a:hover{text-decoration:underline}
+.chip-tip{background:var(--brand-soft);border:1px solid var(--brand-line);border-radius:12px;padding:10px 14px;font-size:13px;color:var(--text-2)}
+
+/* 三步 */
+.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;counter-reset:step}
+@media(max-width:760px){.steps{grid-template-columns:1fr}}
+.step{background:var(--glass);border:1px solid var(--line);border-radius:var(--radius);padding:22px;box-shadow:var(--shadow);position:relative}
+.step::before{counter-increment:step;content:counter(step);position:absolute;top:18px;right:20px;font-family:var(--mono);font-size:12px;font-weight:700;color:var(--brand);background:var(--brand-soft);border-radius:8px;padding:2px 8px}
+.step h3{font-size:16px;font-weight:750;margin-bottom:8px;padding-right:40px}
+.step p{font-size:13.5px;color:var(--text-2)}
+.step code{font-family:var(--mono);font-size:12px;background:rgba(22,32,46,.06);padding:1px 5px;border-radius:5px}
+
+/* FAQ */
+.faq details{background:var(--glass);border:1px solid var(--line);border-radius:14px;padding:0 18px;margin-bottom:10px;box-shadow:var(--shadow)}
+.faq summary{cursor:pointer;list-style:none;padding:14px 0;font-weight:650;font-size:15px;display:flex;justify-content:space-between;gap:12px}
+.faq summary::-webkit-details-marker{display:none}
+.faq summary::after{content:'+';color:var(--brand);font-weight:800;font-family:var(--mono)}
+.faq details[open] summary::after{content:'–'}
+.faq details p{padding:0 0 16px;font-size:14px;color:var(--text-2)}
+.faq code{font-family:var(--mono);font-size:12px;background:rgba(22,32,46,.06);padding:1px 5px;border-radius:5px}
+
+/* 页脚 */
+footer{margin-top:64px;border-top:1px solid var(--line-soft);background:rgba(248,250,253,.6)}
+.foot{display:flex;flex-wrap:wrap;gap:20px 40px;justify-content:space-between;padding:34px 0 26px}
+.foot-brand{display:flex;gap:12px;align-items:flex-start}
+.foot-brand svg{width:34px;height:34px;flex:none}
+.foot-brand b{display:block;font-size:15px}
+.foot-brand span{font-size:12px;color:var(--text-3);letter-spacing:.06em}
+.foot-links{display:flex;gap:34px;flex-wrap:wrap}
+.foot-links h4{font-size:12px;color:var(--text-3);font-weight:700;letter-spacing:.08em;margin-bottom:8px}
+.foot-links a{display:block;font-size:13.5px;color:var(--text-2);padding:3px 0}
+.foot-links a:hover{color:var(--brand)}
+.copy{display:flex;flex-wrap:wrap;gap:8px 20px;justify-content:space-between;padding:14px 0 28px;border-top:1px solid var(--line-soft);font-size:12px;color:var(--text-3)}
+</style>
+</head>
+<body id="top">
+
+<header class="nav">
+  <div class="wrap nav-in">
+    <a class="brand" href="#top">
+      <svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#1265e0"/><path d="M14 46V20h8l10 14 10-14h8v26h-7V31l-9 13h-4l-9-13v15z" fill="#fff"/></svg>
+      聆境瓦片下载器
+    </a>
+    <nav class="nav-links">
+      <a href="#features">能力</a>
+      <a href="#mbtiles">MBTiles</a>
+      <a href="#download">下载</a>
+      <a href="#start">上手</a>
+      <a href="https://github.com/giszhc/tile-download/releases" target="_blank" rel="noopener">版本记录</a>
+      <a href="https://github.com/giszhc/tile-download" target="_blank" rel="noopener">GitHub</a>
+      <a class="nav-cta" href="#download">下载</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+
+<section class="hero wrap">
+  <div>
+    <div class="eyebrow">离线底图下载工具 · Windows / macOS / Linux</div>
+    <h1>把底图整块搬回来，<br>断网也能<em>看</em>。</h1>
+    <p class="lead">给一个 XYZ 瓦片地址，先探明服务真正支持到第几级，再整块下载成 MBTiles 单文件或散图。几十万张也不会卡在零碎文件上，中断了重跑一个请求都不多发。</p>
+    <ul class="keywords">
+      <li>级别自探测</li><li>断点续传</li><li>MBTiles</li><li>自适应并发</li><li>批量任务</li><li>离线预览</li>
+    </ul>
+    <div class="cta-row">
+      <a class="btn btn-primary" href="#download">下载安装包</a>
+      <a class="btn btn-ghost" href="#features">看能力</a>
+    </div>
+    <ul class="trust">
+      <li><b>免费</b>无需账号</li>
+      <li><b>v1.4.1</b>最新正式版</li>
+      <li><b>不用装 Python</b>包内是可执行文件</li>
+    </ul>
+  </div>
+
+  <figure class="term" aria-label="运行示例">
+    <div class="term-bar"><i></i><i></i><i></i><span>聆听瓦片下载器 — 终端</span></div>
+    <pre><span class="dim">=== 聆境瓦片下载器 ===</span>
+底图服务地址: https://…/img=bc0007-png-{z}-{x}-{y}
+最大级别 [18]: <span class="hl">19</span>
+最小级别 [0]: 0
+并发线程数 [16]: 32
+输出目录 [.]: F:\tiles\bc0007
+输出格式 [mbtiles]:
+裁剪范围: 96.101,18.082,129.061,45.125
+
+<span class="dim">探测真实可用级别（从 19 级往下，并发取样）……</span>
+  <span class="warn">-> 实际可用上限为 12 级，已从 19 级自动下调</span>
+预计约 <span class="hl">185,225</span> 张瓦片（0–12 级）。
+  -> 瓦片写进 bc0007.mbtiles
+
+进度 3864/185225  写 3864  败 0  186 张/秒 1.4 MB/s
+并发 28/32  成功率 99%  429:0  p95 480ms  剩余约 15 分钟
+
+<span class="ok">完成：写入 185225，耗时 16 分 32 秒。</span>
+  -> 双击 preview.cmd 看预览</pre>
+  </figure>
+</section>
+
+<section class="stats wrap" aria-label="关键数据">
+  <div class="stat"><b>60,301</b><span>张/秒 写盘（MBTiles 实测）</span></div>
+  <div class="stat"><b>0 请求</b><span>断点续传时已存在瓦片</span></div>
+  <div class="stat"><b>19 → 12</b><span>填大了自动降到真实级别</span></div>
+  <div class="stat"><b>4 平台</b><span>Windows · macOS ×2 · Linux</span></div>
+</section>
+
+<section class="pad wrap" id="features">
+  <div class="sec-head">
+    <div class="eyebrow">核心能力</div>
+    <h2>六件事，下瓦片最常卡住的地方</h2>
+    <p>不是功能清单，是实际用起来会撞上的几堵墙：级别填错白跑、几十万小文件卡盘、中断重来、被限流封 IP。</p>
+  </div>
+  <div class="cards">
+    <article class="card">
+      <div class="ico">01</div>
+      <h3>自动探明级别</h3>
+      <p>很多服务对超范围的级别照样回 200 加一张空白占位图。下载前同级取多张比内容，判到真实上限再开跑。</p>
+      <div class="spec">实测 19 级 → 自动降到 12 级</div>
+    </article>
+    <article class="card">
+      <div class="ico">02</div>
+      <h3>MBTiles 单文件</h3>
+      <p>小文件写盘只有 325 张/秒，写进 SQLite 单文件快两个数量级。QGIS、GDAL 直接能开。</p>
+      <div class="spec">60,301 张/秒 · 默认格式</div>
+    </article>
+    <article class="card">
+      <div class="ico">03</div>
+      <h3>断点续传</h3>
+      <p>中断后重跑，本地已有的瓦片在提交任务前就判掉，不发请求。both 模式缺一侧从另一侧本地补齐。</p>
+      <div class="spec">1365 张续传：1365 请求 → 0</div>
+    </article>
+    <article class="card">
+      <div class="ico">04</div>
+      <h3>自适应并发</h3>
+      <p>并发在设定上限内自己调：稳定时慢慢加，遇到 429 减半并全体冷却，优先遵守 Retry-After。可选全局每秒限速。</p>
+      <div class="spec">AIMD · --max-rps</div>
+    </article>
+    <article class="card">
+      <div class="ico">05</div>
+      <h3>批量任务</h3>
+      <p>一个 JSON 配置写多个地址，一个进程顺序跑完。每个任务独立输出目录、独立并发预算，失败的不影响后面的。</p>
+      <div class="spec">--config tasks.json</div>
+    </article>
+    <article class="card">
+      <div class="ico">06</div>
+      <h3>双击就能看</h3>
+      <p>下完自动生成 Leaflet 预览页，MBTiles 也附带一个双击启动的本地服务，自动识别 256 / 512 / 128 像素瓦片。</p>
+      <div class="spec">preview.cmd / preview.command</div>
+    </article>
+  </div>
+</section>
+
+<section class="pad wrap" id="mbtiles">
+  <div class="sec-head">
+    <div class="eyebrow">为什么默认是 MBTiles</div>
+    <h2>几十万个小文件，卡的是磁盘。</h2>
+  </div>
+  <div class="split">
+    <div>
+      <p class="lead">目录树写小文件在 NTFS 上实测只有 325 张/秒，几十万张就是硬瓶颈，还会带出挪不动、备份慢、杀软扫卡死的问题。写进一个 SQLite 数据库，实测 6 万张/秒。</p>
+      <ul class="check-list">
+        <li>MBTiles 是 GIS 通用格式，QGIS / GDAL 直接打开</li>
+        <li>TMS 行号已转换好，不用自己翻转</li>
+        <li>也可以选散图（files）或两种都出（both）</li>
+        <li>写库前先写临时文件、原子替换，不留半张图</li>
+      </ul>
+    </div>
+    <div class="bars" aria-label="写盘吞吐对比">
+      <div class="bar-row">
+        <div class="bar-label"><span>目录树小文件（NTFS）</span><b>325 张/秒</b></div>
+        <div class="bar-track"><div class="bar-fill old" style="width:2%"></div></div>
+      </div>
+      <div class="bar-row">
+        <div class="bar-label"><span>MBTiles 单文件（SQLite）</span><b>60,301 张/秒</b></div>
+        <div class="bar-track"><div class="bar-fill" style="width:100%"></div></div>
+      </div>
+      <div class="bar-note">本机实测，1365 张续传基准见仓库 BENCHMARK.md。数值只用于同条件对比。</div>
+    </div>
+  </div>
+</section>
+
+<section class="pad wrap" id="download">
+  <div class="sec-head">
+    <div class="eyebrow">下载</div>
+    <h2>挑一个，装上就能用。</h2>
+    <p>压缩包里是可执行文件和启动脚本，不用装 Python。点按钮直接下最新正式版 v1.4.1。</p>
+  </div>
+
+  <div class="dl-grid">
+    <article class="dl-card">
+      <h3>Windows</h3>
+      <div class="sub">Windows 10 / 11 · x64</div>
+      <dl class="dl-meta">
+        <dt>格式</dt><dd>.zip</dd>
+        <dt>大小</dt><dd>9.3 MB</dd>
+        <dt>版本</dt><dd>v1.4.1</dd>
+        <dt>程序</dt><dd>聆境瓦片下载器.exe</dd>
+      </dl>
+      <a class="btn btn-primary" href="https://github.com/giszhc/tile-download/releases/latest/download/tile-download-windows-x64.zip">下载 Windows 版</a>
+    </article>
+
+    <article class="dl-card">
+      <h3>macOS</h3>
+      <div class="sub">Apple 芯片 · M1 到 M4</div>
+      <dl class="dl-meta">
+        <dt>格式</dt><dd>.tar.gz</dd>
+        <dt>大小</dt><dd>8.0 MB</dd>
+        <dt>版本</dt><dd>v1.4.1</dd>
+        <dt>程序</dt><dd>聆境瓦片下载器</dd>
+      </dl>
+      <a class="btn btn-primary" href="https://github.com/giszhc/tile-download/releases/latest/download/tile-download-macos-arm64.tar.gz">下载 Apple 芯片版</a>
+    </article>
+
+    <article class="dl-card">
+      <h3>macOS</h3>
+      <div class="sub">Intel 芯片 · 2020 年前机型</div>
+      <dl class="dl-meta">
+        <dt>格式</dt><dd>.tar.gz</dd>
+        <dt>大小</dt><dd>8.6 MB</dd>
+        <dt>版本</dt><dd>v1.4.1</dd>
+        <dt>程序</dt><dd>聆境瓦片下载器</dd>
+      </dl>
+      <a class="btn btn-primary" href="https://github.com/giszhc/tile-download/releases/latest/download/tile-download-macos-x64.tar.gz">下载 Intel 版</a>
+    </article>
+
+    <article class="dl-card">
+      <h3>Linux</h3>
+      <div class="sub">x64 · 较新发行版</div>
+      <dl class="dl-meta">
+        <dt>格式</dt><dd>.tar.gz</dd>
+        <dt>大小</dt><dd>9.7 MB</dd>
+        <dt>版本</dt><dd>v1.4.1</dd>
+        <dt>程序</dt><dd>聆境瓦片下载器</dd>
+      </dl>
+      <a class="btn btn-primary" href="https://github.com/giszhc/tile-download/releases/latest/download/tile-download-linux-x64.tar.gz">下载 Linux 版</a>
+    </article>
+  </div>
+
+  <div class="dl-foot">
+    <div class="chip-tip">macOS 分不清芯片？点左上角  →「关于本机」，看「芯片」一行是 Apple M 系列还是 Intel。</div>
+    <div>
+      <a href="https://github.com/giszhc/tile-download/releases" target="_blank" rel="noopener">全部版本</a>
+      &nbsp;·&nbsp;
+      <a href="https://github.com/giszhc/tile-download" target="_blank" rel="noopener">GitHub 仓库</a>
+    </div>
+  </div>
+</section>
+
+<section class="pad wrap" id="start">
+  <div class="sec-head">
+    <div class="eyebrow">上手</div>
+    <h2>三步，跑起来。</h2>
+  </div>
+  <div class="steps">
+    <article class="step">
+      <h3>下载解压</h3>
+      <p>按系统点上面的按钮，解压到任意目录。Windows 双击 <code>聆境瓦片下载器.exe</code>，macOS / Linux 执行 <code>bash run.sh</code>。</p>
+    </article>
+    <article class="step">
+      <h3>填地址和范围</h3>
+      <p>按提示填底图服务地址、最大级别、裁剪范围。最大级别可以放心填大，会自己降到服务真实上限。范围建议一定填，不填是全球。</p>
+    </article>
+    <article class="step">
+      <h3>下完看结果</h3>
+      <p>产物在输出目录：<code>.mbtiles</code> 拖进 QGIS，或双击 <code>preview.cmd</code> 开浏览器预览。中断了直接重跑，自动续传。</p>
+    </article>
+  </div>
+</section>
+
+<section class="pad wrap faq" id="faq">
+  <div class="sec-head">
+    <div class="eyebrow">常见问题</div>
+    <h2>你可能想问的</h2>
+  </div>
+  <details open>
+    <summary>要装 Python 吗？</summary>
+    <p>不用。压缩包里是独立可执行文件，已经内嵌了运行时。源码在 GitHub 仓库里，想改代码的人才需要 Python ≥ 3.10。</p>
+  </details>
+  <details>
+    <summary>免费吗？会上传我的数据吗？</summary>
+    <p>免费。下载过程只和你填的底图服务通信，没有任何遥测或上传。唯一需要联网的地方是预览页从 CDN 加载 Leaflet（下载本身不需要）。</p>
+  </details>
+  <details>
+    <summary>为什么有些瓦片是空白的？</summary>
+    <p>服务对该区域没有测绘数据，返回的是空白占位图。程序也会把这种级别的占位图识别出来，不会当成真数据去硬爬。</p>
+  </details>
+  <details>
+    <summary>能一次下载多个地址吗？</summary>
+    <p>能。写一个 JSON 配置，里面放 <code>defaults</code> 和 <code>tasks</code> 数组，然后 <code>聆境瓦片下载器.exe --config tasks.json</code>。每个任务有自己的输出目录和并发预算。</p>
+  </details>
+  <details>
+    <summary>Windows 提示「未知发布者」或杀软误报？</summary>
+    <p>安装包没有购买代码签名证书，首次打开按提示确认即可。PyInstaller 打包的程序偶尔被杀软误报，加白名单或放行即可。</p>
+  </details>
+  <details>
+    <summary>下载速度很慢，是不是工具的问题？</summary>
+    <p>吞吐 = 并发 ÷ 单请求耗时。对端 0.6 秒一张、16 并发就是约 25 张/秒。可以在提示里把并发调高，或加 <code>--max-rps</code> 控速；被限流时程序会自动降并发。</p>
+  </details>
+</section>
+
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="foot">
+      <div class="foot-brand">
+        <svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#1265e0"/><path d="M14 46V20h8l10 14 10-14h8v26h-7V31l-9 13h-4l-9-13v15z" fill="#fff"/></svg>
+        <div>
+          <b>聆境瓦片下载器</b>
+          <span>LINGJING TILE DOWNLOADER</span>
+          <p style="font-size:12.5px;color:var(--text-3);margin-top:6px;max-width:26em">把底图整块搬回本地，断网也能看。</p>
+        </div>
+      </div>
+      <div class="foot-links">
+        <div>
+          <h4>导航</h4>
+          <a href="#features">能力</a>
+          <a href="#mbtiles">MBTiles</a>
+          <a href="#download">下载</a>
+          <a href="#faq">常见问题</a>
+        </div>
+        <div>
+          <h4>链接</h4>
+          <a href="https://github.com/giszhc/tile-download" target="_blank" rel="noopener">GitHub 仓库</a>
+          <a href="https://github.com/giszhc/tile-download/releases" target="_blank" rel="noopener">全部版本</a>
+          <a href="https://giszhc.github.io/lingjing-pdf/" target="_blank" rel="noopener">聆境 PDF</a>
+          <a href="mailto:yjnova@126.com">反馈邮箱</a>
+        </div>
+      </div>
+    </div>
+    <div class="copy">
+      <span>© 2026 宇境 · 聆境瓦片下载器 · 当前版本 v1.4.1</span>
+      <span>免费 · 无广告 · 文件不出机器</span>
+    </div>
+  </div>
+</footer>
+
+</body>
+</html>
