@@ -84,11 +84,9 @@ jobs:
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp "dist/聆境瓦片下载器.exe" release/
             cp run.bat release/
-            cp tile_download.py release/
           else
             cp "dist/聆境瓦片下载器" release/
             cp run.sh release/
-            cp tile_download.py release/
             chmod +x "release/聆境瓦片下载器" release/run.sh
           fi
           ls -lh release

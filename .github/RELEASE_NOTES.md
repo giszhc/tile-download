@@ -15,11 +15,13 @@
 | macOS Apple Silicon | `tile-download-macos-arm64.tar.gz` | 解压后执行 `bash run.sh` |
 | macOS Intel | `tile-download-macos-x64.tar.gz` | 解压后执行 `bash run.sh` |
 
-压缩包里同时有独立可执行文件、`tile_download.py` 源码和启动脚本。启动脚本会优先执行同目录的二进制，找不到才回退到 `python3` / `py` / `python`（这种情况需要 Python ≥ 3.10）。**不用装 Python。**
+压缩包里是独立可执行文件 + 启动脚本（`run.bat` / `run.sh`）+ 本说明，**不含 `.py` 源码**（源码在仓库里）。**不用装 Python。**
 
 macOS 两个架构别下错：M 系列芯片用 `arm64`，Intel Mac 用 `x64`。首次打开若提示「无法验证开发者」，`run.sh` 会尝试去掉隔离标记，不行就手动 `xattr -d com.apple.quarantine tile-download`。
 
 ## 本版新增
+
+**发布包去掉 `tile_download.py`。** 以前压缩包里除了可执行文件还塞源码，靠启动脚本在找不到 exe 时退回 `python` 运行——面向不装 Python 的用户，这个兜底没用。现在包里只有可执行文件、启动脚本和说明。启动脚本也简化成只找同目录可执行文件，找不到就提示重新下载。
 
 **断点续传不再发请求。** 以前是拿到响应才判断瓦片是不是已经存在，请求都发出去了。现在提交任务之前就判掉：本地已有的瓦片直接跳过，一个网络请求都不发。`both` 模式缺一侧时从另一侧本地补齐，同样不联网。
 

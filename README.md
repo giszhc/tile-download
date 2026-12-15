@@ -15,7 +15,7 @@
 | macOS（Apple Silicon） | `tile-download-macos-arm64.tar.gz` | `bash run.sh` |
 | macOS（Intel） | `tile-download-macos-x64.tar.gz` | `bash run.sh` |
 
-不用装 Python，压缩包里已经带好了。
+不用装 Python。压缩包里是 `聆境瓦片下载器` 可执行文件 + 启动脚本（`run.bat` / `run.sh`）+ 本说明，**不含 `.py`**——源码在仓库里，要改代码看下一节。
 
 macOS 第一次打开若提示「无法验证开发者」，`run.sh` 会自动去掉下载隔离标记；不行就手动执行 `xattr -d com.apple.quarantine 聆境瓦片下载器`。
 
@@ -27,7 +27,7 @@ macOS 第一次打开若提示「无法验证开发者」，`run.sh` 会自动�
 python tile_download.py
 ```
 
-Windows 也可以直接双击 `run.bat`，macOS / Linux 执行 `bash run.sh`（两个启动脚本都会优先用同目录下的独立可执行文件，没有就退回源码运行）。
+`run.bat` / `run.sh` 是发布包里的启动脚本，找同目录的可执行文件来跑。源码运行不需要它们，直接 `python tile_download.py` 即可。
 
 也可以用 uv 跑：
 
